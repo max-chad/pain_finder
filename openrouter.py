@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import hashlib
 import json
 import logging
@@ -8,7 +7,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from openai import OpenAI
 
 if TYPE_CHECKING:
     from budget import BudgetGuard
@@ -237,7 +235,6 @@ class OpenRouterClient:
         "openrouter": "https://openrouter.ai/api/v1/chat/completions",
         "codex": "https://api.openai.com/v1/chat/completions",
         "openai": "https://api.openai.com/v1/chat/completions",
-        "openai-codex": "https://chatgpt.com/backend-api/codex",
     }
 
     def __init__(
@@ -282,41 +279,13 @@ class OpenRouterClient:
     def _resolve_base_url(self) -> str:
         if self.api_base:
             api_base = self.api_base.rstrip("/")
-            if self.provider == "openai-codex":
-                return api_base.removesuffix("/responses")
             if api_base.endswith("/chat/completions"):
                 return api_base
             return f"{api_base}/chat/completions"
         return self.DEFAULT_BASE_URLS.get(self.provider, self.DEFAULT_BASE_URLS["openai"])
 
-    def _uses_openai_codex_backend(self) -> bool:
-        return self.provider == "openai-codex" or "chatgpt.com/backend-api/codex" in self.base_url.lower()
-
     def _is_openai_compatible(self) -> bool:
-        return self.provider in {"openai", "codex", "openrouter", "openai-codex"}
-
-    @staticmethod
-    def _build_codex_headers(access_token: str) -> dict[str, str]:
-        headers = {
-            "User-Agent": "codex_cli_rs/0.0.0 (pain_finder)",
-            "originator": "codex_cli_rs",
-        }
-        try:
-            if not isinstance(access_token, str) or not access_token.strip():
-                raise ValueError("missing access token")
-            parts = access_token.split(".")
-            if len(parts) < 2:
-                raise ValueError("missing JWT payload")
-            payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
-            claims = json.loads(base64.urlsafe_b64decode(payload_b64))
-            auth_claims = claims.get("https://api.openai.com/auth", {}) if isinstance(claims, dict) else {}
-            account_id = auth_claims.get("chatgpt_account_id") if isinstance(auth_claims, dict) else None
-            if not isinstance(account_id, str) or not account_id.strip():
-                raise ValueError("missing ChatGPT-Account-ID claim")
-            headers["ChatGPT-Account-ID"] = account_id.strip()
-        except Exception as e:
-            raise ValueError("openai-codex routing requires a valid ChatGPT-Account-ID claim") from e
-        return headers
+        return self.provider in {"openai", "codex", "openrouter"}
 
     def _build_headers(self) -> dict[str, str]:
         headers = {
@@ -325,8 +294,6 @@ class OpenRouterClient:
         }
         if self.provider == "openrouter":
             headers.update({"HTTP-Referer": self.app_url, "X-Title": self.app_name})
-        if self._uses_openai_codex_backend():
-            headers.update(self._build_codex_headers(self.api_key))
         return headers
 
     def _build_request_body(self, *, model: str, prompt: str, max_output_tokens: int | None = None) -> dict[str, Any]:
@@ -371,40 +338,6 @@ class OpenRouterClient:
         bounded_response.raise_for_status()
         return json.loads(bounded_response.content.decode(bounded_response.encoding or "utf-8", errors="replace"))
 
-    def _ensure_responses_text_within_limit(self, text: str) -> None:
-        if len(text.encode("utf-8")) > self.max_response_bytes:
-            raise RuntimeError(f"OpenAI Responses text exceeded {self.max_response_bytes} bytes")
-
-    def _extract_responses_text(self, final_response: Any, streamed_parts: list[str]) -> str:
-        text = "".join(part for part in streamed_parts if part).strip()
-        if text:
-            self._ensure_responses_text_within_limit(text)
-            return text
-        direct = getattr(final_response, "output_text", "")
-        if isinstance(direct, str) and direct.strip():
-            stripped = direct.strip()
-            self._ensure_responses_text_within_limit(stripped)
-            return stripped
-        for item in getattr(final_response, "output", []) or []:
-            for content in getattr(item, "content", []) or []:
-                maybe_text = getattr(content, "text", "")
-                if isinstance(maybe_text, str) and maybe_text.strip():
-                    stripped = maybe_text.strip()
-                    self._ensure_responses_text_within_limit(stripped)
-                    return stripped
-        return ""
-
-    @staticmethod
-    def _responses_usage_to_dict(usage: Any) -> dict[str, int] | None:
-        if usage is None:
-            return None
-        prompt_tokens = OpenRouterClient._usage_token_count(getattr(usage, "input_tokens", 0))
-        completion_tokens = OpenRouterClient._usage_token_count(getattr(usage, "output_tokens", 0))
-        return {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-        }
-
     @staticmethod
     def _usage_token_count(value: Any) -> int:
         try:
@@ -412,103 +345,6 @@ class OpenRouterClient:
         except (OverflowError, TypeError, ValueError):
             return 0
         return max(0, parsed)
-
-    async def _request_codex_responses_payload(
-        self,
-        *,
-        prompt: str,
-        model: str,
-        max_output_tokens: int | None = None,
-    ) -> tuple[dict[str, Any] | None, dict[str, int] | None]:
-        def _run() -> tuple[dict[str, Any] | None, dict[str, int] | None]:
-            client = OpenAI(
-                api_key=self.api_key,
-                base_url=self.base_url,
-                default_headers=self._build_codex_headers(self.api_key),
-            )
-            streamed_parts: list[str] = []
-            stream_kwargs: dict[str, Any] = {
-                "model": model,
-                "instructions": "Return only the JSON object requested by the user task.",
-                "input": [
-                    {
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": prompt}],
-                    }
-                ],
-                "store": False,
-            }
-            token_limit = max_output_tokens if max_output_tokens is not None else self.max_tokens
-            if token_limit is not None:
-                stream_kwargs["max_output_tokens"] = token_limit
-            if self.reasoning_effort:
-                stream_kwargs["reasoning"] = {"effort": self.reasoning_effort, "summary": "auto"}
-            streamed_bytes = 0
-            with client.responses.stream(**stream_kwargs) as stream:
-                for event in stream:
-                    event_type = getattr(event, "type", "")
-                    if event_type in {"response.output_text.delta", "output_text.delta"}:
-                        delta = getattr(event, "delta", "")
-                        if delta:
-                            streamed_bytes += len(delta.encode("utf-8"))
-                            if streamed_bytes > self.max_response_bytes:
-                                raise RuntimeError(f"OpenAI Responses stream exceeded {self.max_response_bytes} bytes")
-                            streamed_parts.append(delta)
-                final_response = stream.get_final_response()
-            raw_text = self._extract_responses_text(final_response, streamed_parts)
-            if not raw_text:
-                return None, self._responses_usage_to_dict(getattr(final_response, "usage", None))
-            payload = self._safe_json_load(raw_text)
-            usage = self._responses_usage_to_dict(getattr(final_response, "usage", None))
-            return payload, usage
-
-        return await asyncio.to_thread(_run)
-
-    async def _record_usage_from_usage_dict(
-        self,
-        *,
-        usage: dict[str, int] | None,
-        model: str,
-        operation: str,
-        post_id: str | None,
-        prompt_hash: str,
-        fallback_reason: str | None,
-        schema_version: str,
-        candidate_stage: str,
-    ) -> None:
-        if not usage:
-            return
-        prompt_tokens = self._usage_token_count(usage.get("prompt_tokens", 0))
-        completion_tokens = self._usage_token_count(usage.get("completion_tokens", 0))
-        cost_usd = self._estimate_cost_usd(model, prompt_tokens, completion_tokens)
-
-        if self.budget_guard is not None:
-            try:
-                await self.budget_guard.record_usage(
-                    model=model,
-                    operation=operation,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    cost_usd=cost_usd,
-                    post_id=post_id,
-                    prompt_hash=prompt_hash,
-                    fallback_reason=fallback_reason,
-                    schema_version=schema_version,
-                    provider=self.provider,
-                    request_path=self._request_path(),
-                    candidate_stage=candidate_stage,
-                )
-            except Exception as e:
-                logger.warning(
-                    "llm_usage_record_failed model=%s operation=%s post_id=%s error=%s",
-                    model,
-                    operation,
-                    post_id,
-                    e,
-                )
-                raise OpenRouterUsageAccountingError(
-                    f"llm_usage_record_failed model={model} operation={operation} post_id={post_id}"
-                ) from e
 
     def set_budget_guard(self, budget_guard: "BudgetGuard | None") -> None:
         self.budget_guard = budget_guard
@@ -658,40 +494,6 @@ class OpenRouterClient:
                 return cached_payload
 
         async with await self._admit_budget(operation):
-            if self._uses_openai_codex_backend():
-                try:
-                    payload, usage = await self._request_codex_responses_payload(
-                        prompt=prompt,
-                        model=model,
-                        max_output_tokens=max_output_tokens,
-                    )
-                except Exception as e:
-                    logger.warning("OpenAI Codex request failed: %s", e)
-                    return None
-                await self._record_usage_from_usage_dict(
-                    usage=usage,
-                    model=model,
-                    operation=operation,
-                    post_id=post_id,
-                    prompt_hash=prompt_hash,
-                    fallback_reason=fallback_reason,
-                    schema_version=schema_version,
-                    candidate_stage=candidate_stage,
-                )
-                if payload is None:
-                    return None
-                is_valid_payload = validate_payload(payload) if validate_payload is not None else True
-                if is_valid_payload:
-                    await self._set_cached_payload(cache_key=cache_key, model=model, operation=operation, payload=payload)
-                else:
-                    logger.warning(
-                        "openrouter_cache_skip_invalid_payload model=%s operation=%s key=%s",
-                        model,
-                        operation,
-                        cache_key,
-                    )
-                return payload
-
             headers = self._build_headers()
             request_body = self._build_request_body(model=model, prompt=prompt, max_output_tokens=max_output_tokens)
 
@@ -778,8 +580,6 @@ class OpenRouterClient:
         return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
     def _request_path(self) -> str:
-        if self._uses_openai_codex_backend():
-            return f"{self.base_url.rstrip('/')}/responses"
         return self.base_url
 
     @classmethod

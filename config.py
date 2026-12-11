@@ -9,12 +9,12 @@ from url_safety import is_public_http_url
 
 load_dotenv()
 
-LLM_PROVIDERS = {"openrouter", "codex", "openai", "openai-codex"}
+LLM_PROVIDERS = {"openrouter", "codex", "openai"}
 EMBED_PROVIDERS = {"openrouter", "codex", "openai", "bow", "hash", "disabled", "none"}
 DSPY_PROVIDERS = {"openrouter", "codex", "openai"}
 TRUE_VALUES = {"1", "true", "on", "yes"}
 FALSE_VALUES = {"0", "false", "off", "no"}
-CODEX_LIKE_PROVIDERS = {"codex", "openai", "openai-codex"}
+CODEX_LIKE_PROVIDERS = {"codex", "openai"}
 
 
 def _first_env(*names: str, default: str | None = None, required: bool = False) -> str:

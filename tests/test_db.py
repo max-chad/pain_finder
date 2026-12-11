@@ -1067,8 +1067,8 @@ async def test_usage_ledger_and_runtime_flags(db):
         prompt_hash="abc123",
         fallback_reason=None,
         schema_version="primary_v2",
-        provider="openai-codex",
-        request_path="https://chatgpt.com/backend-api/codex/responses",
+        provider="codex",
+        request_path="https://api.openai.com/v1/chat/completions",
         candidate_stage="primary",
     )
     await db.record_llm_usage(

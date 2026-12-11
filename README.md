@@ -18,9 +18,8 @@
   - Hacker News Algolia API (`scraper_hn.py`)
   - Configured review pages (`scraper_reviews.py`)
 - Classifies pain with `legacy|b2b|dual` modes and strict JSON schemas.
-- Defaults the full LLM stack (primary parse, legacy fallback, deep dive, clustering, GTM, embeddings) to Codex/OpenAI-compatible routing, with OpenRouter-compatible env aliases still supported.
-- For `openai-codex` / ChatGPT Codex backend calls, the runtime now mirrors Codex CLI request headers (`originator`, Codex-style `User-Agent`, `ChatGPT-Account-ID`) so quota/account routing stays on the Codex path instead of generic ChatGPT handling.
-- Can route the primary Reddit pain parse through an optional DSPy/Codex (`gpt-5.3-spark`, `high`) backend, with the same provider defaults.
+- Defaults the full LLM stack (primary parse, legacy fallback, deep dive, clustering, GTM, embeddings) to the official OpenAI API (`LLM_PROVIDER=codex` or `openai`, authenticated with an API key), with OpenRouter-compatible env aliases still supported.
+- Can route the primary Reddit pain parse through an optional DSPy backend (`gpt-5.3-spark`, `high`), with the same provider defaults.
 - Tracks monetization signals (`pain_level`, `willingness_to_pay`, `is_monetizable`, `niche_category`, `competitor_tags`).
 - Verifies evidence spans against source text, marks hard-negative noise, and caps promotion scores when evidence is not grounded.
 - Auto-runs deep dives on high-value signals and supports manual deep dives.
@@ -209,11 +208,6 @@ Hermes-mode delivery:
 - `DIGEST_MAX_ITEMS_PER_GROUP`
 - `CURRENT_OPPORTUNITY_MAX_AGE_DAYS`
 - `EVERGREEN_MAX_AGE_DAYS`
-
-Codex reserve routing note:
-
-- True reserve-credential selection requires more than one `openai-codex` credential in Hermes (`hermes auth add openai-codex --type oauth --label reserve`).
-- With only one Codex credential in Hermes, runtime fixes can align request headers and account routing, but they cannot invent a separate reserve credential.
 
 Paths and source auth:
 
