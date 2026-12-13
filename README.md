@@ -374,11 +374,18 @@ The calibration artifact is advisory. It does not rewrite code or runtime weight
 
 For labeling rules and the seed-set caveats, see `eval/README.md`.
 
-## Current Hardening Status
+## Design Notes
 
-The `codex/full-ultragoal-hardening` branch integrates runtime hardening from `codex/autonomous-audit-fixes` and a smaller, tested rewrite of the evidence/feedback/product-eval core from `bot/277606-external-review-plan`. It does not wholesale-merge the older product branch, and it does not claim production readiness without `python healthcheck.py --fail-on-job-errors`, live source smoke, and operator review. See `docs/reports/2026-06-26-full-ultragoal-intake.md` and `docs/reports/2026-06-26-full-ultragoal-readiness.md`.
+- `main.py` is the composition root: services and callbacks are injected into `bot.py`, `pipeline.py` and `scheduler.py`; there are no hidden globals.
+- `config.py` reads required env at import time (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `LLM_API_KEY` or a legacy alias), so a missing value fails at startup.
+- Database changes are additive only: new columns go into `PAIN_POINT_COLUMNS` and a named migration in `db.py`; existing columns are never dropped or renamed.
+- SQLite runs with `WAL`, `synchronous=NORMAL`, `busy_timeout=5000` and `foreign_keys=ON`.
+- Every LLM path checks the budget guard first; `/resume` overrides a pause only until the next UTC midnight.
+- `CLASSIFIER_MODE=dual` is the safe default: strict B2B analysis first, legacy fallback second.
+- Reports are written atomically (`.tmp` file, then `os.replace`).
+- Cross-source duplicates are marked `triage_status='merged'`; export and digest queries skip `merged` and `discarded` rows.
+- Telegram callback payloads may contain `:` inside `post_id`, so they are parsed with bounded splits.
 
-## Upgrade Notes
+## Status
 
-- Gemini upgrade (Phases 1-4 + initial aggressive improvements): `docs/changes/2026-02-24-gemini-upgrade.md`
-- Expansion upgrade (Phases 5-8): `docs/changes/2026-02-24-phase5-8-expansion.md`
+A working prototype, not a production service: before relying on it, run `python healthcheck.py --fail-on-job-errors` and the live source smoke checks above.
