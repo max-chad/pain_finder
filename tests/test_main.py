@@ -621,7 +621,11 @@ async def test_run_wires_components_and_teardown(monkeypatch, tmp_path):
     assert isinstance(bot.classifier.dspy_parser, FakeDSPyParser)
     assert bot.classifier.dspy_parser.kwargs["provider"] == main.config.DSPY_PROVIDER
     assert bot.classifier.dspy_parser.kwargs["timeout_seconds"] == main.config.DSPY_TIMEOUT_SECONDS
-    assert bot.classifier.dspy_parser.kwargs["budget_guard"] is not None
+    guard = FakeOpenRouterClient.instances[0].kwargs["budget_guard"]
+    assert guard.db is db
+    assert bot.classifier.dspy_parser.kwargs["budget_guard"] is guard
+    assert FakeDeduplicator.instances[0].embedder.kwargs["budget_guard"] is guard
+    assert FakeEmbedder.instances[0].kwargs["pricing_map"] is main.config.LLM_MODEL_PRICING
     assert FakeEmbedder.instances[0].kwargs["provider"] == main.config.EMBED_PROVIDER
     assert FakeOpenRouterClient.instances[0].kwargs["provider"] == main.config.LLM_PROVIDER
     assert FakeOpenRouterClient.instances[0].kwargs["reasoning_effort"] == main.config.LLM_REASONING_EFFORT

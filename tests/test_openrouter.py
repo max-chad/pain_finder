@@ -2,6 +2,7 @@
 
 
 import asyncio
+import gzip
 import json
 import httpx
 import pytest
@@ -446,6 +447,48 @@ async def test_openrouter_uses_cache_hit_without_http_call():
     cache_db.get_cached_llm_payload.assert_awaited_once()
 
 
+async def test_compressed_response_is_charged_once_without_retry(respx_mock):
+    db = _InMemoryBudgetDb()
+    client = OpenRouterClient(
+        api_key="test-key", model="m", budget_guard=BudgetGuard(db, 1),
+        pricing_map={"m": {"prompt_per_1k": 1.0, "completion_per_1k": 2.0}},
+    )
+    response = {
+        "choices": [{"message": {"content": '{"category":"wish","summary":"CSV exports","severity":"low"}'}}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 9},
+    }
+    route = respx_mock.post(client.base_url).mock(
+        return_value=httpx.Response(200, headers={"content-encoding": "gzip"}, content=gzip.compress(json.dumps(response).encode())),
+    )
+    result = await client.analyze_legacy_post("title", "body")
+    assert result.summary == "CSV exports"
+    assert route.call_count == len(db.recorded_usage) == 1
+    assert db.spent_today_usd == pytest.approx(0.03)
+
+
+@pytest.mark.parametrize("body", [b"invalid JSON", b"x" * 17])
+async def test_unusable_success_response_still_estimates_spend_and_enforces_cap(respx_mock, body):
+    db = _InMemoryBudgetDb()
+    client = OpenRouterClient(
+        api_key="test-key", model="m", budget_guard=BudgetGuard(db, 0.001), max_response_bytes=16,
+        pricing_map={"m": {"prompt_per_1k": 1.0, "completion_per_1k": 2.0}},
+    )
+    route = respx_mock.post(client.base_url).mock(return_value=httpx.Response(200, content=body))
+    assert await client.analyze_post("title", "body") is None
+    assert db.recorded_usage[0]["fallback_reason"] == "estimated_usage"
+    assert db.recorded_usage[0]["completion_tokens"] == (min(len(body), 16) + 3) // 4
+    with pytest.raises(BudgetCapReachedError):
+        await client.analyze_post("second", "body")
+    assert route.call_count == 1
+
+
+async def test_missing_pricing_prevents_a_chat_request(respx_mock):
+    client = OpenRouterClient(api_key="test-key", model="paid", budget_guard=BudgetGuard(_InMemoryBudgetDb(), 1))
+    with pytest.raises(OpenRouterUsageAccountingError, match="LLM_MODEL_PRICING_JSON"):
+        await client.analyze_post("title", "body")
+    assert not respx_mock.calls
+
+
 async def test_openrouter_serializes_overlapping_cache_misses_until_usage_settles(monkeypatch):
     db = _InMemoryBudgetDb()
     guard = BudgetGuard(db=db, daily_cap_usd=1.0)
@@ -718,7 +761,7 @@ async def test_usage_tracking_tolerates_malformed_token_counts(respx_mock):
         )
     )
     budget = AsyncMock()
-    client = OpenRouterClient(api_key="test-key", model="m1", budget_guard=budget)
+    client = OpenRouterClient(api_key="test-key", model="m1:free", budget_guard=budget)
 
     result = await client.analyze_post(title="Title", body="Body", post_id="reddit:abc")
 
@@ -726,6 +769,7 @@ async def test_usage_tracking_tolerates_malformed_token_counts(respx_mock):
     call_kwargs = budget.record_usage.await_args.kwargs
     assert call_kwargs["prompt_tokens"] == 0
     assert call_kwargs["completion_tokens"] == 0
+    assert call_kwargs["cost_usd"] == 0
 
 
 async def test_usage_tracking_tolerates_overflow_token_counts(respx_mock):
@@ -746,14 +790,19 @@ async def test_usage_tracking_tolerates_overflow_token_counts(respx_mock):
         )
     )
     budget = AsyncMock()
-    client = OpenRouterClient(api_key="test-key", model="m1", budget_guard=budget)
+    client = OpenRouterClient(
+        api_key="test-key", model="m1", budget_guard=budget,
+        pricing_map={"m1": {"prompt_per_1k": 0.002, "completion_per_1k": 0.004}},
+    )
 
     result = await client.analyze_post(title="Title", body="Body", post_id="reddit:abc")
 
     assert result is not None
     call_kwargs = budget.record_usage.await_args.kwargs
-    assert call_kwargs["prompt_tokens"] == 0
+    assert call_kwargs["prompt_tokens"] > 0
     assert call_kwargs["completion_tokens"] == 50
+    assert call_kwargs["cost_usd"] > 0.0002
+    assert call_kwargs["fallback_reason"] == "estimated_usage"
 
 
 async def test_usage_tracking_records_usage_before_provider_payload_shape_failure(respx_mock):
@@ -805,7 +854,10 @@ async def test_usage_tracking_failure_raises_accounting_error(respx_mock):
     )
     budget = AsyncMock()
     budget.record_usage.side_effect = RuntimeError("db locked")
-    client = OpenRouterClient(api_key="test-key", model="m1", budget_guard=budget)
+    client = OpenRouterClient(
+        api_key="test-key", model="m1", budget_guard=budget,
+        pricing_map={"m1": {"prompt_per_1k": 0.002, "completion_per_1k": 0.004}},
+    )
 
     with pytest.raises(OpenRouterUsageAccountingError, match="llm_usage_record_failed") as excinfo:
         await client.analyze_post(title="Title", body="Body", post_id="reddit:abc")
@@ -832,7 +884,10 @@ async def test_legacy_usage_tracking_records_fallback_reason(respx_mock):
         )
     )
     budget = AsyncMock()
-    client = OpenRouterClient(api_key="test-key", model="m1", budget_guard=budget)
+    client = OpenRouterClient(
+        api_key="test-key", model="m1", budget_guard=budget,
+        pricing_map={"m1": {"prompt_per_1k": 0.002, "completion_per_1k": 0.004}},
+    )
 
     result = await client.analyze_legacy_post(
         title="Wish",

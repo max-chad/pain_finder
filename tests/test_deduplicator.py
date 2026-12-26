@@ -2,11 +2,15 @@ import json
 import math
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import pytest
 import pytest_asyncio
 
+from budget import BudgetCapReachedError, BudgetGuard
 from db import Database
 from deduplicator import Deduplicator
 from embedder import Embedder
+from openrouter import OpenRouterClient
 
 
 def _make_vec(val: float, dim: int = 96) -> list[float]:
@@ -99,6 +103,56 @@ class TestFindAndMerge:
 
 
 class TestBackfill:
+    async def test_remote_backfill_bills_once_and_leaves_remaining_rows_for_resume(self, db, respx_mock):
+        for post_id in ("a", "b", "c"):
+            await _insert(db, post_id)
+        route = respx_mock.post("https://openrouter.ai/api/v1/embeddings").mock(
+            return_value=httpx.Response(200, json={"data": [{"embedding": [3, 4]}], "usage": {"total_tokens": 10}}),
+        )
+        guard = BudgetGuard(db=db, daily_cap_usd=0.01)
+        embedder = Embedder(api_key="test", model="vec", budget_guard=guard, pricing_map={"vec": {"prompt_per_1k": 1.0}})
+        dedup = Deduplicator(db=db, embedder=embedder)
+
+        assert await dedup.backfill() == 0
+        assert await dedup.backfill() == 0
+        assert route.call_count == 1
+        assert await db.get_daily_spend_usd() == pytest.approx(0.01)
+        assert len(await db.get_pain_points_without_embeddings()) == 2
+        assert (await db.get_pain_points_with_embeddings())[0]["emb_vector"] == [0.6, 0.8]
+        chat = OpenRouterClient(api_key="test", model="test:free", budget_guard=guard)
+        with pytest.raises(BudgetCapReachedError):
+            await chat.analyze_post("title", "body")
+
+        await guard.resume_until_next_utc_day()
+        await dedup.backfill()
+        assert route.call_count == 3
+        assert not await db.get_pain_points_without_embeddings()
+
+    @pytest.mark.parametrize("failure", ["pricing", "paused", "read", "write"])
+    async def test_blocked_backfill_never_substitutes_local_vectors(self, db, failure, monkeypatch, respx_mock):
+        for post_id in ("a", "b"):
+            await _insert(db, post_id)
+        guard = BudgetGuard(db=db, daily_cap_usd=1.0)
+        pricing = {"vec": {"prompt_per_1k": 0.1}}
+        if failure == "pricing":
+            pricing.clear()
+        elif failure == "paused":
+            await db.pause_llm("test")
+        elif failure == "read":
+            monkeypatch.setattr(db, "get_daily_spend_usd", AsyncMock(side_effect=RuntimeError("read failed")))
+        else:
+            monkeypatch.setattr(db, "record_llm_usage", AsyncMock(side_effect=RuntimeError("write failed")))
+            respx_mock.post("https://openrouter.ai/api/v1/embeddings").mock(
+                return_value=httpx.Response(200, json={"data": [{"embedding": [1.0]}]}),
+            )
+
+        embedder = Embedder(api_key="test", model="vec", budget_guard=guard, pricing_map=pricing)
+        assert await Deduplicator(db=db, embedder=embedder).backfill() == 0
+        assert len(await db.get_pain_points_without_embeddings()) == 2
+        assert len(respx_mock.calls) == (1 if failure == "write" else 0)
+        if failure == "write":
+            assert (await db.get_runtime_flags())["pause_reason"] == "usage_record_failed"
+
     async def test_backfill_embeds_and_merges_known_pair(self, db):
         """Two records without embeddings from different sources get merged."""
         await _insert(db, "reddit_post", source="reddit")

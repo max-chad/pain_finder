@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from budget import BudgetCapReachedError, UsageAccountingError
+
 if TYPE_CHECKING:
     from db import Database
     from embedder import Embedder
@@ -112,6 +114,9 @@ class Deduplicator:
                 text = f"{record['title']} {record['body']}"
                 vec = await self.embedder.embed(text)
                 await self._db.store_embedding(record["post_id"], vec)
+            except (BudgetCapReachedError, UsageAccountingError) as exc:
+                logger.warning("dedup backfill: deferring remaining embeddings (%s)", exc)
+                break
             except Exception as exc:
                 embed_failed_count += 1
                 logger.warning(

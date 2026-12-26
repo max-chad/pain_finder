@@ -302,6 +302,22 @@ async def test_analyze_post_records_dspy_lm_history_usage(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unchanged_dspy_history_uses_current_prediction_tokens(monkeypatch):
+    db = _InMemoryBudgetDb()
+    parser = DSPyRedditPainParser(
+        api_key="test-key", provider="codex", model="model", budget_guard=BudgetGuard(db, 1),
+        pricing_map={"openai/model": {"prompt_per_1k": 1.0, "completion_per_1k": 2.0}},
+    )
+    parser._dspy = SimpleNamespace(settings=SimpleNamespace(context=lambda lm: _NullContext()))
+    parser._lm = SimpleNamespace(history=[{"usage": {"prompt_tokens": 1000, "completion_tokens": 500}}])
+    prediction = {"token_usage": {"input_tokens": 7, "output_tokens": 3}}
+    monkeypatch.setattr(parser, "_ensure_program", lambda: lambda **kwargs: prediction)
+    assert await parser.analyze_post(_post()) is None
+    assert db.recorded_usage[0]["cost_usd"] == pytest.approx(0.013)
+    assert not db.paused
+
+
+@pytest.mark.asyncio
 async def test_analyze_post_skips_dspy_when_budget_guard_has_no_pricing(monkeypatch):
     budget_guard = AsyncMock()
     parser = DSPyRedditPainParser(

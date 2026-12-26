@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from classifier import PainSignal
+from pipeline import AnalysisPipeline, classify_opportunity_bucket
 from rejected_noise import HARD_NEGATIVE_TYPES, normalize_rejection_reason
 from scraper import Post
 
@@ -36,7 +37,7 @@ VALID_EVIDENCE_QUALITY = {"none", "unverified", "fuzzy_quote", "exact_quote", "m
 def _safe_int(value: Any, default: int = 0) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -79,11 +80,13 @@ def _require_label_choice(value: Any, *, field_name: str, allowed: set[str]) -> 
 
 
 def _parse_optional_reference_now_ts(value: Any) -> int | None:
-    if value in {None, ""}:
+    if value is None or value == "":
         return None
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(f"invalid reference_now_ts: {value!r}")
     try:
         parsed = int(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid reference_now_ts: {value!r}") from exc
     if parsed <= 0:
         raise ValueError(f"invalid reference_now_ts: {value!r}")
@@ -101,11 +104,14 @@ def _ensure_unique_post_ids(post_ids: list[str], *, duplicate_message: str) -> N
 def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with Path(path).open("r", encoding="utf-8") as handle:
-        for line in handle:
+        for line_number, line in enumerate(handle, 1):
             raw = line.strip()
             if not raw:
                 continue
-            rows.append(json.loads(raw))
+            row = json.loads(raw)
+            if not isinstance(row, dict) or not str(row.get("post_id") or "").strip():
+                raise ValueError(f"{path}:{line_number} requires an object with a post_id")
+            rows.append(row)
     return rows
 
 
@@ -166,7 +172,8 @@ def _normalize_label_row(row: dict[str, Any]) -> dict[str, Any]:
         "reference_now_ts": _parse_optional_reference_now_ts(row.get("reference_now_ts")),
         "hard_negative_type": hard_negative_type,
         "evidence_quality": evidence_quality,
-        "feedback_useful": _safe_bool(row.get("feedback_useful")),
+        "feedback_useful": _require_label_bool(row["feedback_useful"], field_name="feedback_useful") if row.get("feedback_useful") is not None else False,
+        "cluster_useful": _require_label_bool(row["cluster_useful"], field_name="cluster_useful") if row.get("cluster_useful") is not None else None,
         "notes": str(row.get("notes", "")),
     }
 
@@ -188,45 +195,6 @@ def reference_now_ts_from_labels(labels: list[dict[str, Any]], fallback: int | N
     return fallback
 
 
-def classify_opportunity_bucket(
-    post: Post,
-    *,
-    current_opportunity_max_age_days: int = 180,
-    reference_now_ts: int | None = None,
-) -> str:
-    if not post.source_created_ts:
-        return "unknown_age"
-    if reference_now_ts is None:
-        raise ValueError("reference_now_ts is required for deterministic opportunity bucketing")
-    age_seconds = max(0, int(reference_now_ts) - int(post.source_created_ts))
-    age_days = age_seconds / 86400.0
-    if age_days <= max(1, int(current_opportunity_max_age_days)):
-        return "current_opportunity"
-    return "evergreen_pain"
-
-
-def _default_prediction(post: Post, *, reference_now_ts: int, current_opportunity_max_age_days: int) -> dict[str, Any]:
-    return {
-        "post_id": post.post_id,
-        "prediction_status": "missing",
-        "prescreen_score": 0,
-        "is_pain": False,
-        "is_monetizable": False,
-        "post_type": "unclassified",
-        "first_handness": "unknown",
-        "buyer_authority": "unknown",
-        "opportunity_bucket": classify_opportunity_bucket(
-            post,
-            current_opportunity_max_age_days=current_opportunity_max_age_days,
-            reference_now_ts=reference_now_ts,
-        ),
-        "analysis_mode": "missing",
-        "hard_negative_type": "",
-        "verified_evidence_count": 0,
-        "exact_evidence_count": 0,
-    }
-
-
 def prediction_from_signal(
     post: Post,
     signal: PainSignal | None,
@@ -236,11 +204,6 @@ def prediction_from_signal(
     reference_now_ts: int,
     current_opportunity_max_age_days: int,
 ) -> dict[str, Any]:
-    bucket = classify_opportunity_bucket(
-        post,
-        current_opportunity_max_age_days=current_opportunity_max_age_days,
-        reference_now_ts=reference_now_ts,
-    )
     if signal is None:
         return {
             "post_id": post.post_id,
@@ -251,17 +214,24 @@ def prediction_from_signal(
             "post_type": "unclassified",
             "first_handness": "unknown",
             "buyer_authority": "unknown",
-            "opportunity_bucket": bucket,
+            "opportunity_bucket": classify_opportunity_bucket(
+                post, reference_now_ts=reference_now_ts, current_opportunity_max_age_days=current_opportunity_max_age_days
+            ),
             "analysis_mode": prediction_status,
+            "promotion_eligible": False,
+            "evidence_rejection_reason": None,
             "hard_negative_type": "",
+            "verified_evidence": [],
+            "score_components": {},
+            "opportunity_score": 0.0,
             "verified_evidence_count": 0,
             "exact_evidence_count": 0,
         }
-    analysis_payload = signal.analysis_payload if isinstance(signal.analysis_payload, dict) else {}
-    score_components = signal.score_components if isinstance(signal.score_components, dict) else {}
-    hard_negative_type = normalize_rejection_reason(
-        analysis_payload.get("hard_negative_type") or score_components.get("hard_negative_type")
+    AnalysisPipeline.enrich_signal(
+        signal, reference_now_ts=reference_now_ts, current_opportunity_max_age_days=current_opportunity_max_age_days
     )
+    analysis_payload = signal.analysis_payload if isinstance(signal.analysis_payload, dict) else {}
+    score_components = signal.score_components or {}
 
     return {
         "post_id": post.post_id,
@@ -272,9 +242,14 @@ def prediction_from_signal(
         "post_type": _normalized_choice(signal.post_type, allowed=VALID_POST_TYPES, fallback="unclassified"),
         "first_handness": _normalized_choice(signal.first_handness, allowed=VALID_FIRST_HANDNESS, fallback="unknown"),
         "buyer_authority": _normalized_choice(signal.buyer_authority, allowed=VALID_BUYER_AUTHORITY, fallback="unknown"),
-        "opportunity_bucket": bucket,
+        "opportunity_bucket": signal.opportunity_bucket,
         "analysis_mode": str(signal.analysis_mode or "classified"),
-        "hard_negative_type": hard_negative_type,
+        "promotion_eligible": score_components["promotion_eligible"],
+        "evidence_rejection_reason": score_components["evidence_rejection_reason"],
+        "hard_negative_type": score_components["hard_negative_type"],
+        "verified_evidence": analysis_payload.get("verified_evidence", []),
+        "score_components": score_components,
+        "opportunity_score": signal.opportunity_score,
         "verified_evidence_count": _safe_int(score_components.get("verified_evidence_count"), default=0),
         "exact_evidence_count": _safe_int(score_components.get("exact_evidence_count"), default=0),
         "category": str(signal.category or ""),
@@ -293,7 +268,11 @@ async def generate_live_predictions(
     reference_now_ts: int,
     current_opportunity_max_age_days: int = 180,
 ) -> list[dict[str, Any]]:
-    signals = await classifier.classify_batch(posts)
+    candidates = posts
+    if hasattr(classifier, "prescreen_posts"):
+        candidates, _ = classifier.prescreen_posts(posts)
+    candidate_ids = {post.post_id for post in candidates}
+    signals = await classifier.classify_batch(candidates) if candidates else []
     signal_by_post_id = {signal.post.post_id: signal for signal in signals}
     screen_min_rule_score = max(0, _safe_int(getattr(classifier, "screen_min_rule_score", 0), default=0))
 
@@ -303,6 +282,9 @@ async def generate_live_predictions(
         signal = signal_by_post_id.get(post.post_id)
         if prescreen_score < screen_min_rule_score:
             status = "screened_out"
+            signal = None
+        elif post.post_id not in candidate_ids:
+            status = "screen_capped"
             signal = None
         elif signal is None:
             status = "no_signal"
@@ -335,6 +317,16 @@ def _binary_metrics(*, tp: int, fp: int, fn: int) -> dict[str, Any]:
     }
 
 
+def validate_dataset(posts: list[Post], labels: list[dict[str, Any]]) -> dict[str, Post]:
+    _ensure_unique_post_ids([post.post_id for post in posts], duplicate_message="duplicate post_id in posts")
+    _ensure_unique_post_ids([label["post_id"] for label in labels], duplicate_message="duplicate label post_id")
+    posts_by_id = {post.post_id: post for post in posts}
+    for label in labels:
+        if label["post_id"] not in posts_by_id:
+            raise ValueError(f"label references unknown post_id: {label['post_id']}")
+    return posts_by_id
+
+
 def evaluate_predictions(
     *,
     posts: list[Post],
@@ -349,17 +341,15 @@ def evaluate_predictions(
     if resolved_reference_now_ts is None:
         raise ValueError("reference_now_ts is required")
 
-    _ensure_unique_post_ids([post.post_id for post in posts], duplicate_message="duplicate post_id in posts")
-    _ensure_unique_post_ids([label["post_id"] for label in normalized_labels], duplicate_message="duplicate label post_id")
+    posts_by_id = validate_dataset(posts, normalized_labels)
     _ensure_unique_post_ids([str(row["post_id"]) for row in predictions if row.get("post_id")], duplicate_message="duplicate prediction post_id")
 
-    posts_by_id = {post.post_id: post for post in posts}
     label_by_post_id = {label["post_id"]: label for label in normalized_labels}
     prediction_by_post_id = {str(row["post_id"]): row for row in predictions if row.get("post_id")}
 
     pain_tp = pain_fp = pain_fn = 0
     monetizable_tp = monetizable_fp = monetizable_fn = 0
-    stale_leakage_count = 0
+    stale_leakage_post_ids: list[str] = []
     stale_candidate_count = 0
     screening_false_negative_post_ids: list[str] = []
     post_type_confusion: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -373,29 +363,34 @@ def evaluate_predictions(
     exact_evidence_match_count = 0
 
     for post_id, label in label_by_post_id.items():
-        post = posts_by_id.get(post_id)
-        if post is None:
-            raise ValueError(f"label references unknown post_id: {post_id}")
+        post = posts_by_id[post_id]
         prediction = prediction_by_post_id.get(post_id)
         if prediction is None:
-            prediction = _default_prediction(
+            prediction = prediction_from_signal(
                 post,
+                None,
+                prescreen_score=0,
+                prediction_status="missing",
                 reference_now_ts=resolved_reference_now_ts,
                 current_opportunity_max_age_days=current_opportunity_max_age_days,
             )
 
-        prediction_status = str(prediction.get("prediction_status", "missing"))
+        prediction_status = str(prediction.get("prediction_status", "classified"))
         prediction_status_counts[prediction_status] += 1
         predicted_is_pain = _safe_bool(prediction.get("is_pain"))
         predicted_is_monetizable = _safe_bool(prediction.get("is_monetizable"))
         predicted_post_type = _normalized_choice(prediction.get("post_type"), allowed=VALID_POST_TYPES, fallback="unclassified")
         predicted_first_handness = _normalized_choice(prediction.get("first_handness"), allowed=VALID_FIRST_HANDNESS, fallback="unknown")
         predicted_buyer_authority = _normalized_choice(prediction.get("buyer_authority"), allowed=VALID_BUYER_AUTHORITY, fallback="unknown")
-        predicted_bucket = str(prediction.get("opportunity_bucket") or classify_opportunity_bucket(
+        source_bucket = classify_opportunity_bucket(
             post,
             current_opportunity_max_age_days=current_opportunity_max_age_days,
             reference_now_ts=resolved_reference_now_ts,
-        ))
+        )
+        predicted_bucket = str(prediction.get("opportunity_bucket") or source_bucket)
+        # Older prediction files predate the explicit promotion decision.
+        classified = prediction_status == "classified"
+        accepted = classified and _safe_bool(prediction.get("promotion_eligible", predicted_is_pain or predicted_is_monetizable))
         predicted_hard_negative_type = normalize_rejection_reason(prediction.get("hard_negative_type"))
         predicted_exact_evidence_count = _safe_int(prediction.get("exact_evidence_count"), default=0)
 
@@ -419,21 +414,25 @@ def evaluate_predictions(
         elif (not predicted_is_monetizable) and label_is_monetizable:
             monetizable_fn += 1
 
-        if not label_is_current:
+        if not label_is_current and source_bucket == "evergreen_pain":
             stale_candidate_count += 1
-            if predicted_bucket == "current_opportunity":
-                stale_leakage_count += 1
+            if accepted and predicted_bucket == "current_opportunity":
+                stale_leakage_post_ids.append(post_id)
 
         if label_is_pain and prediction_status == "screened_out":
             screening_false_negative_post_ids.append(post_id)
 
         if label_hard_negative_type:
             hard_negative_candidate_count += 1
-            if (
-                predicted_is_monetizable
-                or (predicted_is_pain and not predicted_hard_negative_type)
-                or (predicted_hard_negative_type and predicted_hard_negative_type != label_hard_negative_type)
-            ):
+            if "promotion_eligible" in prediction:
+                false_positive = accepted
+            else:
+                false_positive = classified and (
+                    predicted_is_monetizable
+                    or (predicted_is_pain and not predicted_hard_negative_type)
+                    or bool(predicted_hard_negative_type and predicted_hard_negative_type != label_hard_negative_type)
+                )
+            if false_positive:
                 hard_negative_false_positive_count += 1
 
         if label_evidence_quality in {"exact_quote", "multi_quote"}:
@@ -461,9 +460,10 @@ def evaluate_predictions(
         "pain": _binary_metrics(tp=pain_tp, fp=pain_fp, fn=pain_fn),
         "monetizable": _binary_metrics(tp=monetizable_tp, fp=monetizable_fp, fn=monetizable_fn),
         "stale_leakage": {
-            "count": stale_leakage_count,
+            "count": len(stale_leakage_post_ids),
             "candidate_count": stale_candidate_count,
-            "rate": round(stale_leakage_count / stale_candidate_count, 3) if stale_candidate_count else 0.0,
+            "post_ids": stale_leakage_post_ids,
+            "rate": round(len(stale_leakage_post_ids) / stale_candidate_count, 3) if stale_candidate_count else 0.0,
         },
         "screening_false_negative_count": len(screening_false_negative_post_ids),
         "screening_false_negative_post_ids": screening_false_negative_post_ids,

@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from eval.calibrate_score import CALIBRATION_WEIGHT_KEYS, calibrate_from_files, score_prediction
 from eval_harness import write_jsonl
 
@@ -31,6 +33,36 @@ def test_score_prediction_uses_weights_and_penalties():
     noisy = _prediction("noisy", useful_factor=1.0, monetizable_factor=1.0, evidence_count=1, penalty=0.4)
 
     assert score_prediction(clean, weights) > score_prediction(noisy, weights)
+
+
+def test_calibration_ranks_live_scores_and_excludes_unclassified_rows(tmp_path):
+    labels_path, predictions_path = tmp_path / "labels.jsonl", tmp_path / "predictions.jsonl"
+    write_jsonl(labels_path, [
+        {"post_id": "a", "feedback_useful": False}, {"post_id": "b", "evidence_quality": "exact_quote", "feedback_useful": True},
+        {"post_id": "c", "feedback_useful": False},
+    ])
+    write_jsonl(predictions_path, [
+        {"post_id": "a", "opportunity_score": 35, "score_components": {"promotion_eligible": False}},
+        {"post_id": "b", "opportunity_score": 92.15, "exact_evidence_count": 1, "prediction_status": "classified"},
+        {"post_id": "c", "opportunity_score": 100, "prediction_status": "screen_capped"},
+    ])
+    artifact = calibrate_from_files(labels_path=labels_path, predictions_path=predictions_path, output_path=tmp_path / "ranking.json", top_n=1)
+    assert artifact["matched_prediction_count"] == 3
+    assert artifact["ranked_prediction_count"] == 2
+    assert artifact["top_ranked_post_ids"] == ["b"]
+    assert artifact["metric_summary"]["evidence_exact_match_rate"] == 1.0
+    assert artifact["metric_summary"]["top_n_useful_rate"] == 1.0
+    assert artifact["metric_summary"]["monetizable_precision"] is None
+    for bad_score in (-1, "inf", "nan", "bad"):
+        assert score_prediction({"opportunity_score": bad_score}) == 0.0
+
+
+def test_calibration_rejects_repeated_predictions_before_ranking(tmp_path):
+    labels, predictions = tmp_path / "labels.jsonl", tmp_path / "predictions.jsonl"
+    write_jsonl(labels, [{"post_id": "p1", "feedback_useful": True}])
+    write_jsonl(predictions, [{"post_id": "p1"}, {"post_id": "p1"}])
+    with pytest.raises(ValueError, match="duplicate post_id"):
+        calibrate_from_files(labels_path=labels, predictions_path=predictions, output_path=tmp_path / "scores.json")
 
 
 def test_calibrate_score_writes_deterministic_non_auto_apply_artifact(tmp_path):

@@ -1,12 +1,15 @@
 ﻿import json
+from copy import deepcopy
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
 
 from classifier import PainSignal
 from db import Database
+from eval_harness import prediction_from_signal
 from openrouter import DeepDiveResult
 from pipeline import AnalysisPipeline
 from scraper import Post
@@ -32,7 +35,7 @@ async def test_analyze_subreddit_persists_report_and_rows(db, tmp_path):
             "Same here — we still do this every week.",
             "Manual workaround: export CSV and patch rows in Sheets.",
         ],
-        source_created_at="2026-04-20T10:00:00+00:00",
+        source_created_at="2026-04-20T12:40:00+00:00",
         source_created_ts=1776688800,
         author_name="ops_owner",
     )
@@ -81,7 +84,14 @@ async def test_analyze_subreddit_persists_report_and_rows(db, tmp_path):
         deep_dive_wtp_threshold=8,
     )
 
-    run = await pipeline.analyze_subreddit("python", limit=25)
+    reference = datetime(2026, 4, 21, tzinfo=UTC)
+    predicted = prediction_from_signal(
+        post, deepcopy(signal), prescreen_score=4, prediction_status="classified",
+        reference_now_ts=int(reference.timestamp()), current_opportunity_max_age_days=180,
+    )
+    with patch("pipeline.datetime", wraps=datetime) as clock:
+        clock.now.return_value = reference
+        run = await pipeline.analyze_subreddit("python", limit=25)
 
     assert run.subreddit == "python"
     assert run.post_count == 1
@@ -104,6 +114,8 @@ async def test_analyze_subreddit_persists_report_and_rows(db, tmp_path):
     assert report_payload[0]["comment_tool_mentions"] == []
     assert report_payload[0]["opportunity_score"] > 0
     assert report_payload[0]["score_components"]["consensus_score"] > 0
+    for key in ("opportunity_bucket", "opportunity_score", "score_components", "promotion_eligible", "verified_evidence"):
+        assert report_payload[0][key] == predicted[key]
 
     latest = await db.get_latest_report(subreddit="python")
     assert latest is not None

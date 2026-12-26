@@ -2,11 +2,13 @@ import logging
 import math
 import re
 import hashlib
-import json
 import sys
 from typing import Any
 
 import httpx
+
+from budget import BudgetCapReachedError, BudgetGuard, UsageAccountingError, admit_budget, model_rates, record_provider_usage
+from openrouter import read_provider_payload
 
 try:
     from sentence_transformers import SentenceTransformer  # type: ignore[import-untyped]
@@ -60,6 +62,8 @@ async def _provider_embed_raw(
     provider: str,
     api_base: str = "",
     max_response_bytes: int = MAX_EMBED_RESPONSE_BYTES,
+    budget_guard: BudgetGuard | None = None,
+    pricing_map: dict[str, dict[str, float]] | None = None,
 ) -> list[float]:
     """POST to the configured embeddings endpoint. Raises on non-200 or parse failure."""
     url = _embed_url_for_provider(provider, api_base)
@@ -76,20 +80,35 @@ async def _provider_embed_raw(
         )
 
     max_response_bytes = max(1, max_response_bytes)
-    async with httpx.AsyncClient(timeout=30) as client:
+    rates = model_rates(budget_guard, pricing_map, model=model, provider=provider, embedding=True)
+    async with await admit_budget(budget_guard, "embed"), httpx.AsyncClient(timeout=30) as client:
         async with client.stream(
             "POST",
             url,
             headers=headers,
             json={"model": model, "input": text},
         ) as response:
-            body = bytearray()
-            async for chunk in response.aiter_bytes():
-                body.extend(chunk)
-                if len(body) > max_response_bytes:
-                    raise RuntimeError(f"Embedding response exceeded {max_response_bytes} bytes")
-        response.raise_for_status()
-    payload = json.loads(bytes(body).decode(response.encoding or "utf-8", errors="replace"))
+            payload = await read_provider_payload(response, max_response_bytes)
+        if budget_guard is not None:
+            usage = payload.get("usage") if isinstance(payload, dict) else None
+            if not isinstance(usage, dict):
+                usage = {}
+            await record_provider_usage(
+                budget_guard,
+                rates=rates,
+                prompt_tokens=usage.get("prompt_tokens", usage.get("input_tokens", usage.get("total_tokens"))),
+                completion_tokens=0,
+                prompt_text=text,
+                completion_text="",
+                model=model,
+                operation="embed",
+                provider=provider,
+                request_path=url,
+                prompt_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                candidate_stage="dedup",
+            )
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid embedding response")
     return _coerce_embedding_vector(payload["data"][0]["embedding"])
 
 
@@ -113,7 +132,7 @@ class Embedder:
     """Three-tier embedding with graceful fallback.
 
     Priority: configured API provider → sentence-transformers (local) → bag-of-words.
-    embed() never raises; it always returns a list[float].
+    A budget block leaves the row for a later backfill with the configured model.
     """
 
     def __init__(
@@ -124,16 +143,20 @@ class Embedder:
         provider: str = "openrouter",
         api_base: str = "",
         max_response_bytes: int = MAX_EMBED_RESPONSE_BYTES,
+        budget_guard: BudgetGuard | None = None,
+        pricing_map: dict[str, dict[str, float]] | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
         self._provider = provider.strip().lower() or "openrouter"
         self._api_base = api_base.strip()
         self._max_response_bytes = max(1, max_response_bytes)
+        self._budget_guard = budget_guard
+        self._pricing_map = pricing_map
         self._st_model: Any = None  # lazy-loaded SentenceTransformer instance
 
     async def embed(self, text: str) -> list[float]:
-        """Return an embedding vector. Always succeeds."""
+        """Fall back on provider failures and propagate explicit budget blocks."""
         if self._provider in {"bow", "hash", "disabled", "none"}:
             return _bow_embed(text)
 
@@ -145,7 +168,11 @@ class Embedder:
                 provider=self._provider,
                 api_base=self._api_base,
                 max_response_bytes=self._max_response_bytes,
+                budget_guard=self._budget_guard,
+                pricing_map=self._pricing_map,
             )
+        except (BudgetCapReachedError, UsageAccountingError):
+            raise
         except Exception as exc:
             logger.warning("Provider embed failed (%s), trying sentence-transformers", exc)
 

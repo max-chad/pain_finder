@@ -291,9 +291,11 @@ def _model_pricing_env(raw: str) -> dict[str, dict[str, float]]:
         for key in ("prompt_per_1k", "completion_per_1k"):
             if key not in pricing:
                 continue
+            if isinstance(pricing[key], bool):
+                raise ValueError("LLM_MODEL_PRICING_JSON price values must be numbers")
             try:
                 value = float(pricing[key])
-            except (TypeError, ValueError) as exc:
+            except (OverflowError, TypeError, ValueError) as exc:
                 raise ValueError("LLM_MODEL_PRICING_JSON price values must be numbers") from exc
             if not math.isfinite(value):
                 raise ValueError("LLM_MODEL_PRICING_JSON price values must be finite")

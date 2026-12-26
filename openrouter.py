@@ -4,26 +4,35 @@ import json
 import logging
 from dataclasses import dataclass, field
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx
 
-if TYPE_CHECKING:
-    from budget import BudgetGuard
+from budget import BudgetGuard, UsageAccountingError, admit_budget, model_rates, record_provider_usage
 
 logger = logging.getLogger(__name__)
 
-
-class OpenRouterUsageAccountingError(Exception):
-    """Raised when usage accounting persistence fails."""
+OpenRouterUsageAccountingError = UsageAccountingError
 
 
-class _NullBudgetAdmission:
-    async def __aenter__(self) -> "_NullBudgetAdmission":
-        return self
-
-    async def __aexit__(self, *_exc: object) -> None:
-        return None
+async def read_provider_payload(response: httpx.Response, max_bytes: int) -> dict[str, Any] | str:
+    """Keep a bounded text sample for cost estimation if a successful response is unusable."""
+    response.raise_for_status()
+    body = bytearray()
+    # httpx already decompresses aiter_bytes(). Rebuilding a Response can decode it twice.
+    async for chunk in response.aiter_bytes():
+        remaining = max_bytes - len(body)
+        if len(chunk) > remaining:
+            body.extend(chunk[:remaining])
+            logger.warning("Provider response exceeded %d bytes", max_bytes)
+            return body.decode("utf-8", errors="replace")
+        body.extend(chunk)
+    text = body.decode(response.encoding or "utf-8", errors="replace")
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        return text
+    return payload if isinstance(payload, dict) else text
 
 
 VALID_CATEGORIES = {"complaint", "unsolved", "wish"}
@@ -262,7 +271,7 @@ class OpenRouterClient:
         self.deep_dive_model = deep_dive_model or model
         self.cluster_model = cluster_model or model
         self.gtm_model = gtm_model or model
-        self.pricing_map = pricing_map or {}
+        self.pricing_map = pricing_map
         self.budget_guard = budget_guard
         self.cache_db = cache_db
         self.provider = provider.strip().lower() or "openrouter"
@@ -321,30 +330,9 @@ class OpenRouterClient:
         url: str,
         payload: dict[str, Any],
         headers: dict[str, str],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | str:
         async with client.stream("POST", url, json=payload, headers=headers) as response:
-            body = bytearray()
-            async for chunk in response.aiter_bytes():
-                body.extend(chunk)
-                if len(body) > self.max_response_bytes:
-                    raise RuntimeError(f"LLM response exceeded {self.max_response_bytes} bytes")
-            bounded_response = httpx.Response(
-                response.status_code,
-                headers=response.headers,
-                content=bytes(body),
-                request=response.request,
-                extensions=response.extensions,
-            )
-        bounded_response.raise_for_status()
-        return json.loads(bounded_response.content.decode(bounded_response.encoding or "utf-8", errors="replace"))
-
-    @staticmethod
-    def _usage_token_count(value: Any) -> int:
-        try:
-            parsed = int(value or 0)
-        except (OverflowError, TypeError, ValueError):
-            return 0
-        return max(0, parsed)
+            return await read_provider_payload(response, self.max_response_bytes)
 
     def set_budget_guard(self, budget_guard: "BudgetGuard | None") -> None:
         self.budget_guard = budget_guard
@@ -493,7 +481,8 @@ class OpenRouterClient:
                 logger.info("openrouter_cache_hit model=%s operation=%s", model, operation)
                 return cached_payload
 
-        async with await self._admit_budget(operation):
+        rates = model_rates(self.budget_guard, self.pricing_map, model=model, provider=self.provider)
+        async with await admit_budget(self.budget_guard, operation):
             headers = self._build_headers()
             request_body = self._build_request_body(model=model, prompt=prompt, max_output_tokens=max_output_tokens)
 
@@ -508,16 +497,30 @@ class OpenRouterClient:
                                 payload=request_body,
                                 headers=headers,
                             )
-                            await self._record_usage_from_response(
-                                response_json=response_json,
-                                model=model,
-                                operation=operation,
-                                post_id=post_id,
-                                prompt_hash=prompt_hash,
-                                fallback_reason=fallback_reason,
-                                schema_version=schema_version,
-                                candidate_stage=candidate_stage,
-                            )
+                            if self.budget_guard is not None:
+                                usage = response_json.get("usage") if isinstance(response_json, dict) else None
+                                if not isinstance(usage, dict):
+                                    usage = {}
+                                await record_provider_usage(
+                                    self.budget_guard,
+                                    rates=rates,
+                                    prompt_tokens=usage.get("prompt_tokens", usage.get("input_tokens")),
+                                    completion_tokens=usage.get("completion_tokens", usage.get("output_tokens")),
+                                    prompt_text=prompt,
+                                    completion_text=str(response_json.get("choices", [])) if isinstance(response_json, dict) else response_json,
+                                    model=model,
+                                    operation=operation,
+                                    post_id=post_id,
+                                    prompt_hash=prompt_hash,
+                                    fallback_reason=fallback_reason,
+                                    schema_version=schema_version,
+                                    provider=self.provider,
+                                    request_path=self._request_path(),
+                                    candidate_stage=candidate_stage,
+                                )
+                            if not isinstance(response_json, dict):
+                                logger.warning("Invalid provider response for %s", operation)
+                                return None
                             content = response_json["choices"][0]["message"]["content"]
                             payload = self._safe_json_load(content)
                             is_valid_payload = validate_payload(payload) if validate_payload is not None else True
@@ -565,15 +568,6 @@ class OpenRouterClient:
             except (httpx.HTTPError, KeyError, IndexError, TypeError, AttributeError, RuntimeError, json.JSONDecodeError) as e:
                 logger.warning("OpenRouter request failed: %s", e)
                 return None
-
-    async def _admit_budget(self, operation: str) -> Any:
-        if self.budget_guard is None:
-            return _NullBudgetAdmission()
-        admit = getattr(self.budget_guard, "admit", None)
-        if callable(admit) and hasattr(type(self.budget_guard), "admit"):
-            return await admit(operation)
-        await self.budget_guard.ensure_can_spend(operation)
-        return _NullBudgetAdmission()
 
     @staticmethod
     def _prompt_hash(prompt: str) -> str:
@@ -639,62 +633,6 @@ class OpenRouterClient:
             await set_fn(cache_key=cache_key, model=model, operation=operation, payload=payload)
         except Exception as e:
             logger.warning("OpenRouter cache write failed for key=%s: %s", cache_key, e)
-
-    async def _record_usage_from_response(
-        self,
-        *,
-        response_json: dict[str, Any],
-        model: str,
-        operation: str,
-        post_id: str | None,
-        prompt_hash: str,
-        fallback_reason: str | None,
-        schema_version: str,
-        candidate_stage: str,
-    ) -> None:
-        usage = response_json.get("usage")
-        if not isinstance(usage, dict):
-            return
-
-        prompt_tokens = self._usage_token_count(usage.get("prompt_tokens", 0))
-        completion_tokens = self._usage_token_count(usage.get("completion_tokens", 0))
-        cost_usd = self._estimate_cost_usd(model, prompt_tokens, completion_tokens)
-
-        if self.budget_guard is not None:
-            try:
-                await self.budget_guard.record_usage(
-                    model=model,
-                    operation=operation,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    cost_usd=cost_usd,
-                    post_id=post_id,
-                    prompt_hash=prompt_hash,
-                    fallback_reason=fallback_reason,
-                    schema_version=schema_version,
-                    provider=self.provider,
-                    request_path=self._request_path(),
-                    candidate_stage=candidate_stage,
-                )
-            except Exception as e:
-                logger.warning(
-                    "llm_usage_record_failed model=%s operation=%s post_id=%s error=%s",
-                    model,
-                    operation,
-                    post_id,
-                    e,
-                )
-                raise OpenRouterUsageAccountingError(
-                    f"llm_usage_record_failed model={model} operation={operation} post_id={post_id}"
-                ) from e
-
-    def _estimate_cost_usd(self, model: str, prompt_tokens: int, completion_tokens: int) -> float:
-        pricing = self.pricing_map.get(model, {})
-        prompt_per_1k = float(pricing.get("prompt_per_1k", 0) or 0)
-        completion_per_1k = float(pricing.get("completion_per_1k", 0) or 0)
-        prompt_cost = (prompt_tokens / 1000.0) * prompt_per_1k
-        completion_cost = (completion_tokens / 1000.0) * completion_per_1k
-        return round(prompt_cost + completion_cost, 8)
 
     @staticmethod
     def _safe_json_load(raw_content: str) -> dict[str, Any]:

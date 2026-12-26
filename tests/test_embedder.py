@@ -157,8 +157,7 @@ class TestOpenRouterEmbed:
         assert result[_stable_token_bucket("hello", 96)] > result[_stable_token_bucket("world", 96)]
 
     @respx.mock
-    async def test_embed_never_raises(self):
-        """embed() must not propagate any exception."""
+    async def test_provider_error_without_local_model_returns_bow(self):
         respx.post("https://openrouter.ai/api/v1/embeddings").mock(
             return_value=httpx.Response(500, json={})
         )

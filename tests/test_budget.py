@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from budget import BudgetCapReachedError, BudgetGuard
+from budget import BudgetCapReachedError, BudgetGuard, UsageAccountingError, model_rates, record_provider_usage
 
 
 class _InMemoryBudgetDb:
@@ -155,6 +155,57 @@ async def test_resume_until_next_utc_day_sets_override():
     assert resume_until.hour == 0
     assert resume_until.minute == 0
     db.set_resume_override_until.assert_awaited_once()
+    assert not guard._resume_override_active(resume_until.isoformat(), resume_until)
+
+
+@pytest.mark.parametrize("pause_fails", [False, True])
+async def test_failed_ledger_blocks_next_call_until_explicit_resume(pause_fails):
+    db = _InMemoryBudgetDb()
+    db.record_llm_usage = AsyncMock(side_effect=RuntimeError("write failed"))
+    if pause_fails:
+        db.pause_llm = AsyncMock(side_effect=RuntimeError("disk full"))
+    guard = BudgetGuard(db=db, daily_cap_usd=1.0)
+    notify = AsyncMock()
+    guard.set_on_pause_callback(notify)
+
+    with pytest.raises(UsageAccountingError, match="llm_usage_record_failed") as failure:
+        async with await guard.admit("embed"):
+            await record_provider_usage(
+                guard, model="vectors", operation="embed", rates=(0.1, 0), prompt_tokens=15,
+                completion_tokens=0, prompt_text="text", completion_text="",
+            )
+    assert str(failure.value.__cause__) == "write failed"
+    status = await guard.get_status()
+    assert status.llm_paused and status.pause_reason == "usage_record_failed"
+    if not pause_fails:
+        notify.assert_awaited_once_with("usage_record_failed")
+    with pytest.raises(UsageAccountingError if pause_fails else BudgetCapReachedError):
+        await guard.admit("classify_primary")
+    await guard.resume_until_next_utc_day()
+    async with await guard.admit("classify_primary"):
+        db.record_llm_usage.assert_awaited_once()
+
+
+@pytest.mark.parametrize("entry", [None, {}, {"prompt_per_1k": 1}, {"prompt_per_1k": False, "completion_per_1k": 0}])
+def test_guarded_chat_requires_complete_pricing_even_for_free_suffix_on_other_providers(entry):
+    guard = BudgetGuard(db=_InMemoryBudgetDb(), daily_cap_usd=1.0)
+    pricing = {"model:free": entry} if entry is not None else None
+    with pytest.raises(UsageAccountingError, match="LLM_MODEL_PRICING_JSON"):
+        model_rates(guard, pricing, model="model:free", provider="codex")
+
+
+async def test_paid_missing_counts_are_estimated_without_erasing_fallback_reason():
+    db = _InMemoryBudgetDb()
+    guard = BudgetGuard(db=db, daily_cap_usd=1.0)
+    await record_provider_usage(
+        guard, model="chat", operation="classify_legacy", rates=(0.1, 0.2),
+        prompt_tokens=True, completion_tokens=2**64, prompt_text="abcde", completion_text="hello world",
+        fallback_reason="primary_invalid",
+    )
+    row = db.recorded_usage[0]
+    assert row["prompt_tokens"] == 2 and row["completion_tokens"] == 3
+    assert row["cost_usd"] == pytest.approx(0.0008)
+    assert row["fallback_reason"] == "primary_invalid,estimated_usage"
 
 
 async def test_admit_serializes_concurrent_calls_until_usage_settles():

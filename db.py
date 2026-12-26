@@ -1377,7 +1377,7 @@ class Database:
                 override_dt = datetime.fromisoformat(override_raw)
                 if override_dt.tzinfo is None:
                     override_dt = override_dt.replace(tzinfo=timezone.utc)
-                if now_utc <= override_dt:
+                if now_utc < override_dt:
                     return False
             except ValueError:
                 pass

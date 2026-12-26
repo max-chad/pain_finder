@@ -3,16 +3,19 @@ import importlib
 import importlib.util
 import json
 import runpy
+import sqlite3
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from classifier import PainSignal
 from scraper import Post
 
 
-REFERENCE_NOW_TS = 1776816000  # 2026-04-21T00:00:00Z
+REFERENCE_NOW_TS = 1776729600  # 2026-04-21T00:00:00Z
 
 
 def _load_run_eval_module():
@@ -194,6 +197,29 @@ def test_evaluate_predictions_computes_core_metrics(eval_harness_module, sample_
     assert metrics["buyer_authority_accuracy"] == pytest.approx(0.667)
 
 
+@pytest.mark.parametrize(
+    ("age", "status", "eligible", "candidates", "leaks"),
+    [
+        (None, "classified", True, 0, 0),
+        (180 * 86400, "classified", True, 0, 0),
+        (180 * 86400 + 1, "classified", False, 1, 0),
+        (180 * 86400 + 1, "screen_capped", True, 1, 0),
+        (180 * 86400 + 1, "classified", True, 1, 1),
+    ],
+)
+def test_stale_leakage_requires_a_dated_old_post_and_a_promoted_prediction(
+    eval_harness_module, sample_posts, sample_labels, sample_predictions, age, status, eligible, candidates, leaks
+):
+    post, label, prediction = sample_posts[1], sample_labels[1], sample_predictions[1]
+    post.source_created_ts = REFERENCE_NOW_TS - age if age is not None else None
+    prediction.update(prediction_status=status, promotion_eligible=eligible)
+    metrics = eval_harness_module.evaluate_predictions(posts=[post], labels=[label], predictions=[prediction])
+    assert metrics["stale_leakage"] == {
+        "candidate_count": candidates, "count": leaks, "rate": float(leaks), "post_ids": [post.post_id] if leaks else [],
+    }
+    assert metrics["hard_negative_false_positive"]["count"] == int(eligible and status == "classified")
+
+
 def test_checked_in_labels_exercise_cluster_useful(eval_harness_module):
     run_eval = _load_run_eval_module()
     labels_path = Path(__file__).resolve().parents[1] / "eval" / "labels.jsonl"
@@ -276,10 +302,93 @@ async def test_generate_live_predictions_tracks_prescreener_and_bucket(eval_harn
     assert predictions[0]["is_pain"] is True
     assert predictions[0]["opportunity_bucket"] == "current_opportunity"
     assert predictions[0]["prescreen_score"] == 5
+    assert predictions[0]["promotion_eligible"] is False
+    assert predictions[0]["evidence_rejection_reason"] == "ungrounded_evidence"
+    assert predictions[0]["hard_negative_type"] == "no_evidence"
+    assert predictions[0]["opportunity_score"] == 35.0
     assert predictions[1]["prediction_status"] == "screened_out"
     assert predictions[1]["is_pain"] is False
     assert predictions[1]["opportunity_bucket"] == "evergreen_pain"
     assert predictions[1]["prescreen_score"] == 1
+
+
+async def test_live_evaluation_shortlists_before_requests_and_reuses_cached_evidence(tmp_path, sample_posts, monkeypatch, respx_mock):
+    import config
+
+    run_eval = _load_run_eval_module()
+    db_path = tmp_path / "eval.db"
+    for key, value in {
+        "DB_PATH": str(db_path), "LLM_PROVIDER": "openrouter", "LLM_API_BASE": "", "LLM_MODEL": "sample",
+        "LLM_MODEL_PRICING": {"sample": {"prompt_per_1k": 0.1, "completion_per_1k": 0.2}},
+        "LLM_MAX_CLASSIFICATIONS_PER_RUN": 1, "SCREEN_MAX_LLM_CANDIDATES_PER_RUN": 3,
+        "SCREEN_MIN_RULE_SCORE": 2, "DAILY_BUDGET_USD": 1,
+    }.items():
+        monkeypatch.setattr(config, key, value)
+    sample_posts[0].top_comments = ["Same here, spreadsheet exports take two hours."]
+    payload = {
+        "category": "complaint", "severity": "high", "summary": "Invoice reconciliation",
+        "pain_level": 9, "willingness_to_pay": 8, "is_monetizable": True, "niche_category": "Ops",
+        "evidence_spans": ["reconcile invoices", "spreadsheet exports take two hours", "invented quote"],
+    }
+    route = respx_mock.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json={
+            "choices": [{"message": {"content": json.dumps(payload)}}], "usage": {"input_tokens": 30, "output_tokens": 10},
+        }),
+    )
+    args = argparse.Namespace(classifier_mode="b2b", disable_dspy=True, current_opportunity_max_age_days=3)
+    rows = await run_eval._run_live_predictions(args, REFERENCE_NOW_TS, sample_posts)
+    assert [row["prediction_status"] for row in rows] == ["classified", "screened_out", "screen_capped"]
+    row = rows[0]
+    assert row["promotion_eligible"] and row["opportunity_bucket"] == "current_opportunity"
+    assert row["score_components"]["recency_score"] == 0.45
+    assert row["exact_evidence_count"] == row["verified_evidence_count"] == 2
+    assert [item["source_type"] for item in row["verified_evidence"]] == ["title", "comment", ""]
+    assert row["opportunity_score"] > 35
+    later = await run_eval._run_live_predictions(args, REFERENCE_NOW_TS + 1, sample_posts)
+    assert later[0]["opportunity_bucket"] == "evergreen_pain"
+    assert later[0]["opportunity_score"] < row["opportunity_score"]
+    assert route.call_count == 1
+    db = sqlite3.connect(db_path)
+    try:
+        assert db.execute("SELECT post_id, cost_usd FROM llm_usage_events").fetchall() == [("reddit:p1", 0.005)]
+        assert db.execute("SELECT count(*) FROM pain_points").fetchone() == (0,)
+    finally:
+        db.close()
+
+
+def test_rules_only_replays_seed_decisions_without_runtime_config(tmp_path, monkeypatch, capsys, eval_harness_module):
+    run_eval = _load_run_eval_module()
+    monkeypatch.setitem(sys.modules, "config", None)
+    inputs = ["run_eval.py", "--dataset", "eval/seed_posts.jsonl", "--labels", "eval/labels.jsonl"]
+    monkeypatch.setattr(sys, "argv", [*inputs, "--rules-only", "--output-dir", str(tmp_path)])
+    assert run_eval.main() == 0
+    assert "Offline rules only" in capsys.readouterr().out
+    predictions = tmp_path / "predictions.jsonl"
+    rows = eval_harness_module.load_jsonl(predictions)
+    assert len(rows) == 10
+    assert rows[0]["analysis_mode"] == "legacy"
+    assert rows[0]["opportunity_bucket"] == "current_opportunity"
+    assert rows[1]["opportunity_bucket"] == "evergreen_pain"
+    assert rows[5]["prediction_status"] == "screened_out"
+    assert rows[7]["evidence_rejection_reason"] == "unsupported_post_type"
+    assert rows[9]["promotion_eligible"] is False
+    replay = tmp_path / "replay"
+    monkeypatch.setattr(sys, "argv", [*inputs, "--predictions-path", str(predictions), "--output-dir", str(replay)])
+    assert run_eval.main() == 0
+    for filename in ("predictions.jsonl", "metrics.json"):
+        assert (replay / filename).read_bytes() == (tmp_path / filename).read_bytes()
+
+
+def test_live_rejects_unlabeled_posts_before_loading_credentials(tmp_path, monkeypatch):
+    run_eval = _load_run_eval_module()
+    labels = tmp_path / "labels.jsonl"
+    labels.write_text(Path("eval/labels.jsonl").read_text(encoding="utf-8").splitlines()[0], encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "config", None)
+    monkeypatch.setattr(sys, "argv", [
+        "run_eval.py", "--live", "--dataset", "eval/seed_posts.jsonl", "--labels", str(labels), "--output-dir", str(tmp_path),
+    ])
+    with pytest.raises(SystemExit, match="label for every post"):
+        run_eval.main()
 
 
 def test_run_eval_offline_writes_artifacts(tmp_path, monkeypatch, capsys):
@@ -385,6 +494,8 @@ def test_build_runtime_classifier_wires_budget_guard(monkeypatch):
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
     monkeypatch.setenv("LLM_API_KEY", "key")
     monkeypatch.setenv("DSPY_REDDIT_PARSER_ENABLED", "1")
+    monkeypatch.setenv("SCREEN_MAX_LLM_CANDIDATES_PER_RUN", "20")
+    monkeypatch.setenv("LLM_MAX_CLASSIFICATIONS_PER_RUN", "3")
 
     import classifier
     import config
@@ -405,6 +516,10 @@ def test_build_runtime_classifier_wires_budget_guard(monkeypatch):
     class FakeDSPyRedditPainParser:
         instances = []
 
+        @staticmethod
+        def is_available():
+            return True
+
         def __init__(self, **kwargs):
             self.kwargs = kwargs
             FakeDSPyRedditPainParser.instances.append(self)
@@ -416,13 +531,15 @@ def test_build_runtime_classifier_wires_budget_guard(monkeypatch):
     monkeypatch.setattr(openrouter, "OpenRouterClient", FakeOpenRouterClient)
     monkeypatch.setattr(dspy_parser, "DSPyRedditPainParser", FakeDSPyRedditPainParser)
     monkeypatch.setattr(classifier, "Classifier", FakeClassifier)
-    budget_guard = object()
+    budget_guard = SimpleNamespace(db=object())
     run_eval = _load_run_eval_module()
 
     built = run_eval._build_runtime_classifier(budget_guard=budget_guard)
 
     assert isinstance(built, FakeClassifier)
     assert FakeOpenRouterClient.instances[0].kwargs["budget_guard"] is budget_guard
+    assert FakeOpenRouterClient.instances[0].kwargs["cache_db"] is budget_guard.db
+    assert built.kwargs["screen_max_llm_candidates_per_run"] == 3
     assert FakeDSPyRedditPainParser.instances[0].kwargs["budget_guard"] is budget_guard
     assert FakeDSPyRedditPainParser.instances[0].kwargs["timeout_seconds"] == config.DSPY_TIMEOUT_SECONDS
     assert built.kwargs["openrouter"] is FakeOpenRouterClient.instances[0]

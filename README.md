@@ -1,6 +1,27 @@
 ﻿# pain_finder
 
-`pain_finder` is an operator-controlled, evidence-backed B2B opportunity intelligence pipeline. It ingests pain signals from Reddit, Hacker News, and review sources, verifies source evidence, clusters related signals, and surfaces promotion-eligible opportunity candidates for operator review and GTM follow-up.
+`pain_finder` helps a researcher decide which recurring business problems are worth interviewing customers about. It reads Reddit, Hacker News and product reviews, checks model-generated quotes against the original text, and groups similar complaints. A person reviews the evidence before acting on a lead.
+
+## Three decisions you can inspect without an API key
+
+From the repository root, run the built-in keyword classifier on ten [sample posts](eval/seed_posts.jsonl) and compare the results with [human labels](eval/labels.jsonl). The first command installs dependencies. The second runs offline with no credentials, database or model downloads.
+
+```bash
+python -m pip install -r requirements.txt
+python eval/run_eval.py --rules-only --dataset eval/seed_posts.jsonl --labels eval/labels.jsonl --output-dir eval/artifacts/rules
+```
+
+Three results from this run illustrate how to review a lead. Ages are relative to 21 April 2026. Scores are ranking points, not probabilities.
+
+| Post | Age | Rules result | Reviewer’s interpretation |
+|---|---:|---|---|
+| [Weekly invoice reconciliation](eval/seed_posts.jsonl#L1) | 3 days | 99.85 · current | The founder reports losing half a day every week. Ask who controls the budget. |
+| [Broken incident exports](eval/seed_posts.jsonl#L2) | 280 days | 87.52 · evergreen | The complaint is concrete but outside the 180-day window. Check whether the problem persists. |
+| [Bookkeeping product launch](eval/seed_posts.jsonl#L3) | 11 days | 71.32 · current | **False positive.** The rules matched a real quote from a founder asking for product feedback. It shows no buyer demand. |
+
+Open `eval/artifacts/rules/predictions.jsonl` for the matched quotes, rejection reasons and score components. The command also writes `metrics.json`. These results describe the keyword baseline on ten examples. They say nothing about a live model’s accuracy.
+
+The [scorecard](eval/README.md) explains how to distinguish a missed complaint, a rejected quote and an old lead. The [budget settings](#budget-guardrail-behavior) apply before making paid requests.
 
 ## Glossary
 
@@ -9,7 +30,6 @@
 - `cluster`: a group of related rows that share a recurring pain theme or market signal.
 - `opportunity candidate`: a screened row that looks worth operator review because it has a plausible B2B pain and enough evidence to inspect.
 - `promotion eligible`: a candidate that passed evidence checks and can surface in operator-facing promotion, export, or GTM flows.
-- `decision surface`: the operator-facing review state formed by evidence, scores, hard-negative tags, cluster context, and feedback.
 
 ## What It Does
 
@@ -24,7 +44,7 @@
 - Verifies evidence spans against source text, marks hard-negative noise, and caps promotion scores when evidence is not grounded.
 - Auto-runs deep dives on high-value signals and supports manual deep dives.
 - Runs macro trend clustering over historical high-signal items.
-- Enforces daily LLM budget caps with pause/resume runtime flags.
+- Checks daily spend before chat and embedding requests, with pause and resume controls.
 - Generates GTM assets (names, hero copy, MVP features, pricing, positioning) for selected pain points.
 - Exports filtered data, promotion eligibility, hard-negative type, and verified-evidence counts to CSV and optionally upserts to Google Sheets.
 - Can run in `APP_MODE=hermes`, which disables Telegram polling conflicts and publishes a once-daily grouped `.docx` digest back through the configured bot token/chat.
@@ -51,7 +71,7 @@
 - `digest_delivery.py`: `.docx` daily digest builder grouped by niche/source/category tags.
 - `scheduler.py`: monitored subreddit jobs + macro/HN/review jobs.
 - `bot.py`: Telegram command handlers and inline callback actions.
-- `eval_harness.py` + `eval/run_eval.py`: reproducible hand-labeled evaluation flow for the Reddit parser (live Codex/DSPy or offline saved predictions).
+- `eval_harness.py` + `eval/run_eval.py` evaluate screening, classification and promotion on labeled posts using live or saved predictions.
 - `eval/calibrate_score.py`: deterministic calibration artifact writer for saved predictions; it reports candidate score weights but does not auto-apply them.
 
 ## Telegram Commands
@@ -236,10 +256,20 @@ Paths and source auth:
 
 ## Budget Guardrail Behavior
 
-- Every LLM-dependent operation checks budget state first.
-- Daily spend is aggregated from `llm_usage_events`.
-- If cap is reached, runtime is paused and LLM-dependent scheduled jobs stop on reload.
-- `/resume` sets a temporary override until the next UTC day boundary.
+Set `LLM_MODEL_PRICING_JSON` before using a paid model. Enter the provider's USD rates **per 1,000 tokens** under each exact model ID. Use `prompt_per_1k` and `completion_per_1k` for chat, including DSPy, deep dives, cluster labels and GTM. Remote embeddings only need `prompt_per_1k`. An empty map leaves paid requests blocked.
+
+For an unbilled local chat endpoint, an explicit zero-rate entry looks like this. Replace `local-model` with its exact ID.
+
+```json
+{"local-model": {"prompt_per_1k": 0, "completion_per_1k": 0}}
+```
+
+- OpenRouter model IDs ending in `:free` work without an entry. A local proxy can forward to a billed provider, so its URL alone never implies a zero rate.
+- A valid chat cache hit skips billing. Missing prices block new requests. An unpriced optional DSPy parser defers to the configured chat client.
+- Remote embedding calls use the same guard, including startup backfill. A budget block leaves the post without a new vector for a later backfill. Set `EMBED_PROVIDER=bow` for local bag-of-words vectors.
+- The guard records usage before parsing model output. Missing or invalid paid counts use an estimate of one token per four characters, rounded up. A malformed or oversized HTTP success still counts toward spend using the bounded response sample. The log and `llm_usage_events.fallback_reason` flag estimates as `estimated_usage`.
+- `DAILY_BUDGET_USD` applies to the SQLite ledger for the UTC day. An admitted request can take spend over the limit. Estimates, transport failures and simultaneous processes can cause differences from the provider's bill.
+- The app pauses further guarded requests when it reaches the cap or cannot record usage. If SQLite cannot store the pause either, only the running process can enforce it. Reconcile missing charges before restarting or using `/resume`, which overrides the pause until the next UTC midnight.
 
 ## Export Behavior
 
@@ -268,6 +298,7 @@ Before the first run, set the required env vars. `config.py` imports during star
 export TELEGRAM_BOT_TOKEN=...
 export TELEGRAM_CHAT_ID=...
 export LLM_API_KEY=...
+# Configure paid model rates in LLM_MODEL_PRICING_JSON as described above.
 # Accepted legacy fallbacks: OPENAI_API_KEY or OPENROUTER_API_KEY
 python main.py
 ```
@@ -318,7 +349,7 @@ Add `--require-posts` when a deployment gate should fail if a requested source r
 ```bash
 python healthcheck.py --fail-on-job-errors
 ruff check .
-mypy db.py scraper.py openrouter.py classifier.py pipeline.py bot.py scheduler.py export_sheets.py digest_delivery.py main.py healthcheck.py smoke_collect.py url_safety.py dspy_parser.py eval/run_eval.py eval_harness.py
+mypy db.py scraper.py openrouter.py classifier.py pipeline.py bot.py scheduler.py export_sheets.py digest_delivery.py main.py healthcheck.py smoke_collect.py url_safety.py dspy_parser.py eval/run_eval.py eval_harness.py budget.py config.py deduplicator.py embedder.py eval/calibrate_score.py
 docker compose config -q
 python -m pip_audit -r requirements.txt
 pytest --cov=. --cov-fail-under=80 -q
@@ -326,7 +357,9 @@ pytest --cov=. --cov-fail-under=80 -q
 
 ## Evaluation Harness
 
-The repo includes a checked-in starter scorecard under `eval/` for product-level opportunity quality. Parser metrics are one slice of that scorecard, not the whole goal.
+The [starter scorecard](eval/README.md) contains ten hand-labeled examples. Only two have cluster-usefulness labels and only one post is older than 180 days at the sample reference date. Use it to inspect individual predictions and regressions. It cannot establish production accuracy.
+
+Live runs apply the app's prescreen limits, evidence verification, hard-negative attribution and opportunity scoring at the chosen reference time. They can incur charges and write usage and cached responses to the configured database. The harness skips collection, deduplication, persistence of candidates and deep dives.
 
 Run live against the configured runtime (Codex/OpenAI + optional DSPy):
 
@@ -353,7 +386,7 @@ python eval/run_eval.py \
 Metrics currently include:
 - pain precision / recall / f1
 - monetizable precision / recall / f1
-- stale leakage rate
+- stale leakage among dated, non-current examples older than the configured window
 - screening false negatives
 - post-type confusion
 - first-handness accuracy
@@ -370,7 +403,7 @@ python eval/calibrate_score.py \
   --output eval/artifacts/seed-live/calibration.json
 ```
 
-The calibration artifact is advisory. It does not rewrite code or runtime weights.
+Calibration ranks classified live rows by their saved production score. The artifact is advisory and never changes runtime weights.
 
 For labeling rules and the seed-set caveats, see `eval/README.md`.
 

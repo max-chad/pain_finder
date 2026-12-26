@@ -1,40 +1,25 @@
 # Starter opportunity-quality benchmark
 
-This directory contains the starter benchmark for product-level opportunity quality. It checks whether the pipeline surfaces evidence-backed B2B opportunities an operator would want to review and promote. It is not a readiness proof and it is not a parser-only benchmark.
+Run the classifier against a small set of labeled posts or rescore a saved predictions file offline. The live path uses the same prescreening, evidence checks, promotion rules and scoring as the collection pipeline. It skips source fetching, database deduplication, saving candidates, deep dives and clustering.
 
-## What is in here
-- `seed_posts.jsonl` — small checked-in starter dataset of Reddit-like posts.
-- `labels.jsonl` — hand labels for the seed set, including a small starter `cluster_useful` sample.
-- `labels.schema.json` — label shape and allowed taxonomy values.
-- `run_eval.py` — CLI for evaluating either:
-  - live classifier output from the configured runtime, or
-  - a saved predictions file.
+## Inspect the offline baseline
 
-## Why this exists
-The pipeline has already grown more opinionated:
-- source-age buckets,
-- typed post taxonomy,
-- cheap screening,
-- composite scoring,
-- comment signals,
-- canonical clusters,
-- verified evidence spans,
-- hard-negative taxonomy,
-- operator feedback fields.
+After installing `requirements.txt`, run this command from the repository root.
 
-Without a labeled scorecard, every opportunity-quality change turns into vibe-based debate. This harness makes the product-level review surface measurable, including the starter `cluster_useful` tag.
+```bash
+python eval/run_eval.py --rules-only --dataset eval/seed_posts.jsonl --labels eval/labels.jsonl --output-dir eval/artifacts/rules
+```
 
-## Seed-set caveat
-The checked-in seed set is intentionally small and cheap. It is a starter benchmark, not readiness proof or a release gate.
+This uses the existing keyword classifier with a minimum rule score of two, no candidate cap and no model, database or credentials. It prints a decision for each post and saves the same artifacts as a live run. Look up `reddit:seed3` in `predictions.jsonl` and [the labels](labels.jsonl#L3). Its exact title match passes the evidence check even though the post is a product pitch. This is a false positive worth reviewing.
 
-A few rows are tagged with `cluster_useful` today so the contract can report the starter product-level dimension without pretending full coverage.
+## Sample coverage
 
-Target direction:
-- grow toward 100-150 labeled examples,
-- keep subreddit/domain diversity,
-- expand hard negatives (founder pitches, news, generic advice, B2C noise),
-- refresh labels when taxonomy changes,
-- treat the 100-150 target as direction, not readiness proof.
+- [seed_posts.jsonl](seed_posts.jsonl) contains ten Reddit-like examples.
+- [labels.jsonl](labels.jsonl) contains hand labels using the [label schema](labels.schema.json).
+- Two examples have `cluster_useful` labels. Their useful rate describes the annotations only. No clusterer runs during this evaluation.
+- One example falls outside the default 180-day window at the frozen reference time. A single error changes the sample stale-leakage rate by 100 percentage points.
+
+Use these examples to examine individual decisions and catch regressions. Broader claims about accuracy need a larger, independently labeled set spanning more sources, ages and negative categories.
 
 ## Label fields
 Each `labels.jsonl` row records:
@@ -57,25 +42,21 @@ Current checked-in seed labels use:
 - `reference_now_ts = 1776729600`
 - which corresponds to `2026-04-21T00:00:00Z`
 
-## Metrics reported
-- `pain`: precision / recall / f1
-- `monetizable`: precision / recall / f1
-- `stale_leakage.rate`
-- `screening_false_negative_count`
-- `post_type_confusion`
-- `first_handness_accuracy`
-- `buyer_authority_accuracy`
-- `hard_negative_false_positive`
-- `verified_evidence`
-- `evaluation_contract.cluster_useful`: labeled count / useful count / useful rate
+## Reading the results
 
-These are starter metrics for the opportunity surface. They still include parser behavior, but the unit under review is the opportunity candidate, not the labeler alone.
-The `evaluation_contract` block is where the new product-level `cluster_useful` dimension is summarized.
+- `pain` and `monetizable` report precision, recall and F1 for classifier output. A classified signal can still fail promotion.
+- `prediction_status_counts` distinguishes low rule scores (`screened_out`), candidate limits (`screen_capped`), unsuccessful classification (`no_signal`), returned signals (`classified`) and absent saved rows (`missing`). Only the rule filter contributes to `screening_false_negative_count`.
+- `stale_leakage.candidate_count` counts non-current labels with a known source timestamp older than the chosen window. A leak requires a classified, promotion-eligible prediction marked `current_opportunity`. See `stale_leakage.post_ids` for the affected rows. A recent founder pitch and an undated post both stay outside the denominator.
+- `hard_negative_false_positive` measures how often a labeled hard negative passes promotion. Inspect `hard_negative_type` and `evidence_rejection_reason` in the predictions to see why a row was blocked.
+- `verified_evidence` reports how many `exact_quote` or `multi_quote` labels had at least one exact source match. The check measures text overlap. It cannot establish that a quote supports the interpretation.
+- `post_type_confusion`, `first_handness_accuracy` and `buyer_authority_accuracy` describe the predicted taxonomy.
+- `evaluation_contract` records the reference time, age window and the small `cluster_useful` label summary.
 
-## Run against live Codex / DSPy stack
-This uses the same runtime defaults as the app. If your env already points at Codex + DSPy, the harness will use that.
+Older saved predictions may omit `promotion_eligible`. For those rows, the stale metric uses positive classifier decisions and the hard-negative metric falls back to monetization and rejection tags. Repeat a live run to capture evidence and promotion metadata missing from older files.
 
-Example:
+## Run the live classifier
+
+Configure the [required environment](../README.md#setup-and-run) and [model rates](../README.md#budget-guardrail-behavior) first. Provide one label per post. Live runs may incur charges. They use `DB_PATH` for the response cache, runtime pauses and usage ledger. The smaller positive value of `SCREEN_MAX_LLM_CANDIDATES_PER_RUN` and `LLM_MAX_CLASSIFICATIONS_PER_RUN` limits the shortlist. Zero disables that particular limit.
 
 ```bash
 python eval/run_eval.py \
@@ -86,36 +67,7 @@ python eval/run_eval.py \
   --reference-now-ts 1776729600
 ```
 
-To force the current preferred stack explicitly:
-
-```bash
-export LLM_PROVIDER=codex
-export LLM_MODEL=gpt-5.3-spark
-export LLM_REASONING_EFFORT=high
-export DSPY_PROVIDER=codex
-export DSPY_MODEL=gpt-5.3-spark
-export DSPY_REASONING_EFFORT=high
-python eval/run_eval.py \
-  --dataset eval/seed_posts.jsonl \
-  --labels eval/labels.jsonl \
-  --live \
-  --output-dir eval/artifacts/seed-live \
-  --reference-now-ts 1776729600
-```
-
-Live runs use the configured SQLite database and `DAILY_BUDGET_USD` guard, so they respect runtime pause state and record LLM usage like collection jobs.
-
-If you want to compare without DSPy:
-
-```bash
-python eval/run_eval.py \
-  --dataset eval/seed_posts.jsonl \
-  --labels eval/labels.jsonl \
-  --live \
-  --disable-dspy \
-  --output-dir eval/artifacts/seed-openrouter \
-  --reference-now-ts 1776729600
-```
+Use `--disable-dspy` to skip the optional parser. Live runs default to `CURRENT_OPPORTUNITY_MAX_AGE_DAYS`. Offline runs default to 180 days. Use `--current-opportunity-max-age-days` to keep the same window across runs.
 
 ## Run against a saved predictions file
 Useful when you already captured predictions and want deterministic re-scoring.
@@ -129,12 +81,9 @@ python eval/run_eval.py \
   --reference-now-ts 1776729600
 ```
 
-## Artifact layout
-Each run writes:
-- `metrics.json`
-- `predictions.jsonl`
+## Artifacts
 
-inside the `--output-dir` you pass.
+The chosen output directory contains `metrics.json` and `predictions.jsonl`. Each classified live row includes its score, promotion decision, rejection tags and verified quote matches against the title, body and comments. Offline scoring reads saved predictions as supplied and leaves those decisions intact.
 
 ## Score calibration
 
@@ -147,7 +96,9 @@ python eval/calibrate_score.py \
   --output eval/artifacts/seed-live/calibration.json
 ```
 
-The calibration script does not call live models and does not update runtime weights. Treat the artifact as review input for a later explicit scoring change.
+The script ranks classified live predictions by `opportunity_score`. Saved predictions with explicit `score_components.factors` use the advisory weights and penalties instead. The script skips unclassified rows, makes no model calls and leaves runtime weights unchanged. Older files without scores or factors tie at zero.
+
+Each label and prediction file must contain unique post IDs. Rates use only rows with the corresponding annotation. A `null` rate means the selected rows contain no annotations for that metric.
 
 ## Labeling guidance
 Prefer these rules when expanding the set:
@@ -155,7 +106,7 @@ Prefer these rules when expanding the set:
 - `is_monetizable=true` only when the pain plausibly maps to a software budget owner or operational buyer.
 - `founder_pitch`, `news_analysis`, and generic `advice_thread` rows should mostly be hard negatives.
 - use `hard_negative_type` when a row is intentionally non-promotable, such as founder pitches, news, generic questions, B2C noise, stale items, solved items, or out-of-scope segments.
-- use `evidence_quality=exact_quote` only when the prediction can be anchored to source text rather than inferred from vibes.
+- use `evidence_quality=exact_quote` only when the source contains the quoted text.
 - use `feedback_useful` to model the operator judgement that would make a card worth keeping for future labeling.
 - mark B2C complaints as `is_pain=false` for this product, even if they are emotionally intense.
 - if freshness is ambiguous, label `is_current_opportunity=false` until proven fresh.

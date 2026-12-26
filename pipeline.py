@@ -22,7 +22,7 @@ from classifier import (
     first_handness_score,
 )
 from db import Database
-from evidence import EvidenceSource, VerifiedEvidence, verified_evidence_to_dicts, verify_evidence_spans
+from evidence import EvidenceSource, verified_evidence_to_dicts, verify_evidence_spans
 from openrouter import DeepDiveResult
 from rejected_noise import hard_negative_type_for_signal
 from scraper import Post, RedditScraper
@@ -51,6 +51,27 @@ def safe_artifact_stem(raw: str, *, default: str = "scope") -> str:
     stem = ARTIFACT_STEM_RE.sub("_", str(raw or "").strip())
     stem = stem.strip("._-")
     return stem or default
+
+
+def classify_opportunity_bucket(
+    post: Post,
+    *,
+    current_opportunity_max_age_days: int = 180,
+    reference_now_ts: int | None = None,
+) -> str:
+    if not post.source_created_ts:
+        return "unknown_age"
+    if reference_now_ts is None:
+        raise ValueError("reference_now_ts is required for deterministic opportunity bucketing")
+    age_seconds = max(0, int(reference_now_ts) - int(post.source_created_ts))
+    age_days = age_seconds / 86400.0
+    if age_days <= max(1, int(current_opportunity_max_age_days)):
+        return "current_opportunity"
+    return "evergreen_pain"
+
+
+def screening_limit(screen_max: int, classification_max: int) -> int:
+    return min((limit for limit in (screen_max, classification_max) if limit > 0), default=0)
 
 
 @dataclass
@@ -142,15 +163,13 @@ class AnalysisPipeline:
         skipped_existing_count = len(posts) - len(fresh_posts)
         fresh_post_count = len(fresh_posts)
 
-        configured_limits = [limit for limit in [self.screen_max_llm_candidates_per_run, self.llm_max_classifications_per_run] if limit > 0]
-        screening_limit = min(configured_limits) if configured_limits else 0
         screen_rule_dropped_count = 0
         screen_kept_count = len(fresh_posts)
         screen_capped_count = 0
         if hasattr(self.classifier, "prescreen_posts"):
             fresh_posts, screen_stats = self.classifier.prescreen_posts(
                 fresh_posts,
-                max_candidates=screening_limit,
+                max_candidates=screening_limit(self.screen_max_llm_candidates_per_run, self.llm_max_classifications_per_run),
             )
             screen_rule_dropped_count = int(screen_stats.get("screen_rule_dropped_count", 0))
             screen_kept_count = int(screen_stats.get("screen_kept_count", len(fresh_posts)))
@@ -178,12 +197,15 @@ class AnalysisPipeline:
         primary_success_count = 0
         legacy_fallback_count = 0
         deep_dive_skipped_reasons: dict[str, int] = {}
+        reference_now_ts = int(datetime.now(UTC).timestamp())
 
         for signal in classified_signals:
             embedding: list[float] | None = None
-            opportunity_bucket = self._classify_opportunity_bucket(signal.post)
-            signal.opportunity_bucket = opportunity_bucket
-            self._enrich_signal(signal)
+            self.enrich_signal(
+                signal,
+                reference_now_ts=reference_now_ts,
+                current_opportunity_max_age_days=self.current_opportunity_max_age_days,
+            )
             if signal.analysis_mode in {"b2b", "dspy_b2b"}:
                 primary_success_count += 1
             elif signal.analysis_mode == "legacy_llm":
@@ -238,7 +260,7 @@ class AnalysisPipeline:
                 source_created_at=signal.post.source_created_at,
                 source_created_ts=signal.post.source_created_ts,
                 author_name=signal.post.author_name,
-                opportunity_bucket=opportunity_bucket,
+                opportunity_bucket=signal.opportunity_bucket,
                 post_type=signal.post_type,
                 first_handness=signal.first_handness,
                 buyer_authority=signal.buyer_authority,
@@ -592,10 +614,16 @@ class AnalysisPipeline:
             for signal in signals
         ]
 
-    def _enrich_signal(self, signal: PainSignal) -> None:
+    @classmethod
+    def enrich_signal(cls, signal: PainSignal, *, reference_now_ts: int, current_opportunity_max_age_days: int) -> None:
+        """Apply the same time boundary, evidence checks and scoring before persistence or evaluation."""
+        max_age_days = max(1, int(current_opportunity_max_age_days))
+        signal.opportunity_bucket = classify_opportunity_bucket(
+            signal.post, reference_now_ts=reference_now_ts, current_opportunity_max_age_days=max_age_days
+        )
         comment_signals = extract_comment_market_signals(signal.post, competitor_tags=signal.competitor_tags)
-        recency_score, stale_penalty = self._recency_profile(signal.post, signal.opportunity_bucket)
-        verified_evidence = self._verified_evidence(signal)
+        recency_score, stale_penalty = cls._recency_profile(signal.post, signal.opportunity_bucket, reference_now_ts, max_age_days)
+        verified_evidence = verify_evidence_spans(signal.evidence_spans, cls._evidence_sources(signal.post))
         verified_evidence_dicts = verified_evidence_to_dicts(verified_evidence)
         anchored_evidence_count = sum(1 for item in verified_evidence if item.match_type != "none")
         exact_evidence_count = sum(1 for item in verified_evidence if item.match_type == "exact")
@@ -672,32 +700,27 @@ class AnalysisPipeline:
             "comment_tool_mentions": signal.comment_tool_mentions,
             "comment_shill_risk": signal.comment_shill_risk,
         }
-        if signal.analysis_payload is None:
-            signal.analysis_payload = {}
-        if isinstance(signal.analysis_payload, dict):
-            signal.analysis_payload.setdefault("comment_sample", signal.comment_sample)
-            signal.analysis_payload.setdefault("score_components", signal.score_components)
-            signal.analysis_payload["verified_evidence"] = verified_evidence_dicts
-        promotion_rejection_reason = self._promotion_rejection_reason(signal)
+        promotion_rejection_reason = cls._promotion_rejection_reason(signal, anchored_evidence_count)
         hard_negative_type = hard_negative_type_for_signal(
             post_type=signal.post_type,
             niche_category=signal.niche_category,
             rejection_reason=promotion_rejection_reason,
         )
-        promotion_eligible = promotion_rejection_reason is None
-        if not promotion_eligible:
+        if promotion_rejection_reason is not None:
             signal.opportunity_score = min(signal.opportunity_score, PROMOTION_SCORE_CAP)
-            if signal.score_components is not None:
-                signal.score_components["promotion_score_cap"] = PROMOTION_SCORE_CAP
-        if signal.score_components is not None:
-            signal.score_components["promotion_eligible"] = promotion_eligible
-            signal.score_components["evidence_rejection_reason"] = promotion_rejection_reason
-            signal.score_components["hard_negative_type"] = hard_negative_type
-        if isinstance(signal.analysis_payload, dict):
-            signal.analysis_payload["promotion_eligible"] = promotion_eligible
-            signal.analysis_payload["evidence_rejection_reason"] = promotion_rejection_reason
-            signal.analysis_payload["hard_negative_type"] = hard_negative_type
-            signal.analysis_payload["score_components"] = signal.score_components
+            signal.score_components["promotion_score_cap"] = PROMOTION_SCORE_CAP
+        decision = {
+            "promotion_eligible": promotion_rejection_reason is None,
+            "evidence_rejection_reason": promotion_rejection_reason,
+            "hard_negative_type": hard_negative_type,
+        }
+        signal.score_components.update(decision)
+        if not isinstance(signal.analysis_payload, dict):
+            signal.analysis_payload = {}
+        signal.analysis_payload.update(decision)
+        signal.analysis_payload["comment_sample"] = signal.comment_sample
+        signal.analysis_payload["verified_evidence"] = verified_evidence_dicts
+        signal.analysis_payload["score_components"] = signal.score_components
 
     @staticmethod
     def _evidence_sources(post: Post) -> list[EvidenceSource]:
@@ -731,15 +754,8 @@ class AnalysisPipeline:
                 )
         return sources
 
-    @classmethod
-    def _verified_evidence(cls, signal: PainSignal) -> list[VerifiedEvidence]:
-        return verify_evidence_spans(signal.evidence_spans, cls._evidence_sources(signal.post))
-
-    @classmethod
-    def _grounded_evidence_spans(cls, signal: PainSignal) -> list[str]:
-        return [item.quote for item in cls._verified_evidence(signal) if item.match_type != "none"]
-
-    def _promotion_rejection_reason(self, signal: PainSignal) -> str | None:
+    @staticmethod
+    def _promotion_rejection_reason(signal: PainSignal, anchored_evidence_count: int) -> str | None:
         if not signal.is_monetizable:
             return "not_monetizable"
         if signal.post_type == "news_analysis":
@@ -749,19 +765,20 @@ class AnalysisPipeline:
             "second_hand",
         }:
             return "insufficient_first_hand_evidence"
-        if not self._grounded_evidence_spans(signal):
+        if not anchored_evidence_count:
             return "ungrounded_evidence"
         return None
 
-    def _recency_profile(self, post: Post, bucket: str) -> tuple[float, float]:
+    @staticmethod
+    def _recency_profile(post: Post, bucket: str, reference_now_ts: int, max_age_days: int) -> tuple[float, float]:
         if not post.source_created_ts:
             return 0.35, 0.08
-        age_seconds = max(0, int(datetime.now(UTC).timestamp()) - int(post.source_created_ts))
+        age_seconds = max(0, int(reference_now_ts) - int(post.source_created_ts))
         age_days = age_seconds / 86400.0
         if bucket == "current_opportunity":
-            recency_score = max(0.45, 1.0 - age_days / max(1, self.current_opportunity_max_age_days) * 0.55)
+            recency_score = max(0.45, 1.0 - age_days / max_age_days * 0.55)
             return round(min(1.0, recency_score), 3), 0.0
-        overflow_days = max(0.0, age_days - self.current_opportunity_max_age_days)
+        overflow_days = max(0.0, age_days - max_age_days)
         recency_score = max(0.18, 0.45 - min(365.0, overflow_days) / 365.0 * 0.22)
         stale_penalty = min(0.55, 0.1 + overflow_days / 365.0 * 0.25)
         return round(recency_score, 3), round(stale_penalty, 3)
@@ -796,15 +813,6 @@ class AnalysisPipeline:
         pain_level = _safe_int(row.get("pain_level"))
         wtp = _safe_int(row.get("willingness_to_pay"))
         return round((pain_level + wtp) / 2, 2)
-
-    def _classify_opportunity_bucket(self, post: Post) -> str:
-        if not post.source_created_ts:
-            return "unknown_age"
-        age_seconds = max(0, int(datetime.now(UTC).timestamp()) - int(post.source_created_ts))
-        age_days = age_seconds / 86400.0
-        if age_days <= self.current_opportunity_max_age_days:
-            return "current_opportunity"
-        return "evergreen_pain"
 
     @staticmethod
     def _build_thread_text(title: str, body: str, comments: list[str]) -> str:

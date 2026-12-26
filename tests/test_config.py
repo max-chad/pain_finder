@@ -416,6 +416,7 @@ def test_config_rejects_invalid_model_pricing_environment(monkeypatch):
         ("[]", "LLM_MODEL_PRICING_JSON must be a JSON object"),
         ('{"m1": 1}', "LLM_MODEL_PRICING_JSON must map model names to pricing objects"),
         ('{"m1": {"prompt_per_1k": "free"}}', "LLM_MODEL_PRICING_JSON price values must be numbers"),
+        ('{"m1": {"prompt_per_1k": false}}', "LLM_MODEL_PRICING_JSON price values must be numbers"),
         ('{"m1": {"completion_per_1k": -0.01}}', "LLM_MODEL_PRICING_JSON price values must be non-negative"),
         ('{"m1": {"prompt_per_1k": "nan"}}', "LLM_MODEL_PRICING_JSON price values must be finite"),
         ('{"m1": {"completion_per_1k": "inf"}}', "LLM_MODEL_PRICING_JSON price values must be finite"),
@@ -474,8 +475,11 @@ def test_readme_requires_optional_dspy_dependency_audit():
 def test_readme_documents_operator_controlled_pipeline_and_bootstrap():
     readme = Path("README.md").read_text(encoding="utf-8")
 
-    assert "operator-controlled, evidence-backed B2B opportunity intelligence pipeline" in readme
-    assert "starter scorecard under `eval/` for product-level opportunity quality" in readme
+    assert "A person reviews the evidence" in readme
+    assert "(eval/README.md)" in readme
+    assert "python eval/run_eval.py --rules-only" in readme
+    assert "LLM_MODEL_PRICING_JSON" in readme
+    assert "estimated_usage" in readme
     assert (
         "Before the first run, set the required env vars. `config.py` imports during startup and fails fast if "
         "`TELEGRAM_BOT_TOKEN` or `TELEGRAM_CHAT_ID` is missing or blank. For the LLM key, `LLM_API_KEY` is the "
@@ -493,7 +497,6 @@ def test_readme_documents_operator_controlled_pipeline_and_bootstrap():
         "cluster",
         "opportunity candidate",
         "promotion eligible",
-        "decision surface",
     ]:
         assert f"`{term}`" in readme
 
@@ -501,10 +504,12 @@ def test_readme_documents_operator_controlled_pipeline_and_bootstrap():
 def test_eval_readme_frames_product_level_benchmark():
     eval_readme = Path("eval/README.md").read_text(encoding="utf-8")
 
-    assert "starter benchmark for product-level opportunity quality" in eval_readme
-    assert "not a parser-only benchmark" in eval_readme
-    assert "100-150 labeled examples" in eval_readme
-    assert "direction, not readiness proof" in eval_readme
+    assert "stale_leakage.candidate_count" in eval_readme
+    assert "hard_negative_false_positive" in eval_readme
+    assert "verified_evidence" in eval_readme
+    assert "cluster_useful" in eval_readme
+    assert "independently labeled set" in eval_readme
+    assert "python eval/run_eval.py --rules-only" in eval_readme
 
 
 def test_readme_smoke_collect_all_documents_review_target_requirement():

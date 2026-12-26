@@ -150,17 +150,18 @@ async def run() -> None:
     db = Database(config.DB_PATH)
     await db.init()
 
+    budget_guard = BudgetGuard(db=db, daily_cap_usd=config.DAILY_BUDGET_USD)
     embedder = Embedder(
         api_key=config.EMBED_API_KEY,
         model=config.EMBED_MODEL,
         provider=config.EMBED_PROVIDER,
         api_base=config.EMBED_API_BASE,
+        budget_guard=budget_guard,
+        pricing_map=config.LLM_MODEL_PRICING,
     )
     deduplicator = Deduplicator(db=db, embedder=embedder, threshold=config.DEDUP_SIMILARITY_THRESHOLD)
     dedup_merged = await deduplicator.backfill()
     logger.info("Dedup backfill complete: %d cross-source duplicates merged", dedup_merged)
-
-    budget_guard = BudgetGuard(db=db, daily_cap_usd=config.DAILY_BUDGET_USD)
 
     scraper = RedditScraper(
         client_id=config.REDDIT_CLIENT_ID,
@@ -366,7 +367,7 @@ async def run() -> None:
             await _send_telegram_message_safely(
                 bot.app.bot,
                 chat_id=config.TELEGRAM_CHAT_ID,
-                text=f"Budget cap reached. Monitoring paused. Reason: {reason}. Use /resume to override.",
+                text=f"Monitoring paused. Reason: {reason}. Check the usage ledger before using /resume.",
                 context="budget_pause",
             )
 
