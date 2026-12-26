@@ -26,6 +26,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s - %(message)s",
 )
+# Telegram Bot API URLs include the bot credential. HTTPX logs full URLs at INFO.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -34,15 +36,15 @@ async def _send_grouped_notification_safely(
 ) -> None:
     try:
         await bot.send_grouped_notification(chat_id=chat_id, signals=signals, label=label)
-    except Exception:
-        logger.exception("telegram_grouped_notification_failed stage=notification label=%s", label)
+    except Exception as exc:
+        logger.error("telegram_grouped_notification_failed stage=notification error=%s", type(exc).__name__)
 
 
 async def _send_telegram_message_safely(bot, *, chat_id: int, text: str, context: str) -> None:
     try:
         await bot.send_message(chat_id=chat_id, text=limit_telegram_text(text))
-    except Exception:
-        logger.exception("telegram_message_failed stage=notification context=%s", context)
+    except Exception as exc:
+        logger.error("telegram_message_failed stage=notification context=%s error=%s", context, type(exc).__name__)
 
 
 def _build_review_targets() -> list[ReviewTarget]:

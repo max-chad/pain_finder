@@ -114,7 +114,7 @@ class DSPyRedditPainParser:
                 self.budget_guard, self.pricing_map, model=self.model, provider=self.provider, alias=self._model_name_for_provider()
             )
         except UsageAccountingError as exc:
-            logger.warning("DSPy Reddit parser disabled. %s", exc)
+            logger.warning("DSPy Reddit parser disabled. %s", type(exc).__name__)
             return None
 
         try:
@@ -163,7 +163,7 @@ class DSPyRedditPainParser:
         except (BudgetCapReachedError, UsageAccountingError):
             raise
         except Exception as exc:
-            logger.warning("DSPy Reddit parser failed for %s: %s", post.post_id, exc)
+            logger.warning("DSPy Reddit parser failed for %s: %s", post.post_id, type(exc).__name__)
             return None
 
     def _usage_prompt_text(self, post: Post) -> str:

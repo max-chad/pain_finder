@@ -117,6 +117,8 @@ Required:
 - `TELEGRAM_CHAT_ID`
 - `LLM_API_KEY` (or backward-compatible `OPENAI_API_KEY` / `OPENROUTER_API_KEY`)
 
+Use a private chat for research you want to keep private. Its owner can use all commands and buttons with just `TELEGRAM_CHAT_ID`. For a group or supergroup, set `TELEGRAM_CHAT_ID` to the group ID and `TELEGRAM_OPERATOR_ID` to the positive numeric user ID of the person managing the bot. Without an operator, a group receives scheduled notifications only. Everyone in the group can read replies and exported files. Anonymous senders cannot operate the bot.
+
 Core provider + models:
 
 - `LLM_PROVIDER` (default `codex`)
@@ -330,6 +332,8 @@ Persisted mounts in `docker-compose.yml`:
 
 - `./data -> /app/data` (`DB_PATH=/app/data/pain_finder.db`)
 - `./reports -> /app/reports`
+
+The database contains collected text, analysis, cached model responses and usage records. The database and reports have no automatic expiry. The 24-hour limit applies only to interactive sessions. Restrict access to both folders and set a retention policy for exports, logs and backups. Keep provider credentials in the dedicated key settings and out of endpoint URLs. A configured Google Sheets export creates a separate copy with its own access and retention settings.
 
 ## Source Smoke Checks
 

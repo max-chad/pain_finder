@@ -249,7 +249,7 @@ class MacroTrendClusterer:
             except BudgetCapReachedError:
                 raise
             except Exception as e:
-                logger.warning("Cluster labeling failed, falling back: %s", e)
+                logger.warning("Cluster labeling failed, falling back: %s", type(e).__name__)
 
         signal = "high" if aggregate_wtp >= cluster_size * 7 else "medium" if aggregate_wtp >= cluster_size * 4 else "low"
         return MacroClusterLabel(
@@ -356,7 +356,9 @@ class MacroTrendClusterer:
                 break
         if parts:
             return "-".join(parts)[:96].strip("-")
-        fingerprint = hashlib.sha1("|".join(sorted(fragment for fragment in normalized_fragments if fragment)).encode("utf-8")).hexdigest()[:10]
+        # A stable display key for previously stored clusters.
+        key_text = "|".join(sorted(fragment for fragment in normalized_fragments if fragment))
+        fingerprint = hashlib.sha1(key_text.encode("utf-8"), usedforsecurity=False).hexdigest()[:10]
         return f"cluster-{fingerprint}"
 
     @staticmethod

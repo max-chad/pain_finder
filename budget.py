@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 from db import Database
 
@@ -72,7 +73,7 @@ class BudgetGuard:
             try:
                 await self._on_pause_callback(reason)
             except Exception:
-                logger.exception("Could not notify the operator of a budget pause")
+                logger.error("Could not notify the operator of a budget pause")
 
     async def get_status(self) -> BudgetStatus:
         flags = await self.db.get_runtime_flags()
@@ -144,7 +145,7 @@ class BudgetGuard:
                 fallback_reason=fallback_reason,
                 schema_version=schema_version,
                 provider=provider,
-                request_path=request_path,
+                request_path=_ledger_endpoint(request_path),
                 candidate_stage=candidate_stage,
             )
         except Exception:
@@ -186,6 +187,17 @@ async def admit_budget(guard: BudgetGuard | None, operation: str) -> Any:
         raise
     except Exception as exc:
         raise UsageAccountingError(f"Unable to check the budget before {operation}.") from exc
+
+
+def _ledger_endpoint(value: str | None) -> str | None:
+    """Keep usage attribution without saving URL credentials or query values."""
+    if not value:
+        return value
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    return parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
 
 
 def model_rates(

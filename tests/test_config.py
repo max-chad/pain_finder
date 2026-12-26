@@ -197,6 +197,21 @@ def test_config_rejects_invalid_telegram_chat_id(monkeypatch):
         importlib.reload(config_module)
 
 
+def test_group_operator_is_optional_and_must_be_a_positive_user_id(monkeypatch):
+    import pytest
+
+    config_module = importlib.import_module("config")
+    with monkeypatch.context() as env:
+        env.setenv("TELEGRAM_OPERATOR_ID", "")
+        assert importlib.reload(config_module).TELEGRAM_OPERATOR_ID is None
+        env.setenv("TELEGRAM_OPERATOR_ID", "7")
+        assert importlib.reload(config_module).TELEGRAM_OPERATOR_ID == 7
+        env.setenv("TELEGRAM_OPERATOR_ID", "-7")
+        with pytest.raises(ValueError, match="positive user ID"):
+            importlib.reload(config_module)
+    importlib.reload(config_module)
+
+
 def test_config_rejects_invalid_boolean_environment(monkeypatch):
     import pytest
 
@@ -449,10 +464,16 @@ def test_config_normalizes_model_pricing_environment(monkeypatch):
     assert config_module.LLM_MODEL_PRICING == {"m1": {"prompt_per_1k": 0.002, "completion_per_1k": 0.004}}
 
 
+def test_docker_context_excludes_sqlite_files_and_active_sidecars():
+    rules = set(Path(".dockerignore").read_text(encoding="utf-8").splitlines())
+    assert {".env", "data", "reports", "*.db", "*.db-*", "*.sqlite", "*.sqlite-*", "*.sqlite3", "*.sqlite3-*"} <= rules
+
+
 def test_env_example_lists_operational_limit_knobs():
     env_example = Path(".env.example").read_text(encoding="utf-8")
 
     for key in [
+        "TELEGRAM_OPERATOR_ID=",
         "SCRAPER_MAX_RESPONSE_BYTES=",
         "HN_MAX_RESPONSE_BYTES=",
         "REVIEWS_MAX_HTML_BYTES=",

@@ -262,7 +262,7 @@ async def test_build_shutdown_event_registers_sigint_and_sigterm(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_safe_grouped_notification_swallows_delivery_failure(monkeypatch):
+async def test_safe_grouped_notification_swallows_delivery_failure(monkeypatch, caplog):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
     monkeypatch.setenv("LLM_API_KEY", "key")
@@ -275,6 +275,8 @@ async def test_safe_grouped_notification_swallows_delivery_failure(monkeypatch):
     await main._send_grouped_notification_safely(bot, chat_id=123, signals=signals, label="r/python")
 
     bot.send_grouped_notification.assert_awaited_once_with(chat_id=123, signals=signals, label="r/python")
+    assert not main.logging.getLogger("httpx").isEnabledFor(main.logging.INFO)
+    assert "RuntimeError" in caplog.text and "telegram down" not in caplog.text
 
 
 @pytest.mark.asyncio

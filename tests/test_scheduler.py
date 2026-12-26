@@ -100,7 +100,7 @@ async def test_run_analysis_updates_last_checked_on_success():
     mock_db.update_last_checked.assert_awaited_once_with("python")
 
 
-async def test_run_analysis_skips_last_checked_on_failure():
+async def test_run_analysis_skips_last_checked_on_failure(caplog):
     mock_db = AsyncMock()
     mock_db.is_llm_paused.return_value = False
     mock_analyze = AsyncMock(side_effect=RuntimeError("boom"))
@@ -110,7 +110,8 @@ async def test_run_analysis_skips_last_checked_on_failure():
 
     mock_analyze.assert_awaited_once_with("python")
     mock_db.update_last_checked.assert_not_awaited()
-    mock_db.mark_monitor_failed.assert_awaited_once_with("python", "boom")
+    mock_db.mark_monitor_failed.assert_awaited_once_with("python", "RuntimeError")
+    assert "boom" not in caplog.text
 
 
 async def test_reload_jobs_skips_when_paused():
@@ -231,7 +232,7 @@ async def test_run_hn_records_scheduled_job_success():
     mock_db.mark_scheduled_job_failure.assert_not_awaited()
 
 
-async def test_run_reviews_records_scheduled_job_failure():
+async def test_run_reviews_records_scheduled_job_failure(caplog):
     mock_db = AsyncMock()
     reviews_fn = AsyncMock(side_effect=RuntimeError("reviews down"))
     sched = MonitoringScheduler(
@@ -244,7 +245,8 @@ async def test_run_reviews_records_scheduled_job_failure():
 
     reviews_fn.assert_awaited_once()
     mock_db.mark_scheduled_job_success.assert_not_awaited()
-    mock_db.mark_scheduled_job_failure.assert_awaited_once_with("reviews_ingest", "reviews down")
+    mock_db.mark_scheduled_job_failure.assert_awaited_once_with("reviews_ingest", "RuntimeError")
+    assert "reviews down" not in caplog.text
 
 
 async def test_run_digest_executes_callback():

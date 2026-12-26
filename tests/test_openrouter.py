@@ -624,7 +624,7 @@ async def test_openrouter_stores_successful_response_in_cache():
 
 
 @respx.mock
-async def test_openrouter_does_not_cache_invalid_primary_payload():
+async def test_openrouter_does_not_cache_invalid_primary_payload(caplog):
     route = respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
         side_effect=[
             httpx.Response(
@@ -633,7 +633,7 @@ async def test_openrouter_does_not_cache_invalid_primary_payload():
                     "choices": [
                         {
                             "message": {
-                                "content": '{"is_monetizable": "yes", "pain_level": 11, "willingness_to_pay": 9, "niche_category": "X", "summary": "bad", "category": "complaint", "severity": "high"}'
+                                "content": '{"is_monetizable": "yes", "pain_level": 11, "willingness_to_pay": 9, "niche_category": "X", "summary": "private invalid output", "category": "complaint", "severity": "high"}'
                             }
                         }
                     ]
@@ -663,6 +663,8 @@ async def test_openrouter_does_not_cache_invalid_primary_payload():
     assert first is None
     assert second is not None
     assert second.summary == "valid"
+    assert "failed validation" in caplog.text
+    assert "private invalid output" not in caplog.text
     assert route.call_count == 2
     cache_db.set_cached_llm_payload.assert_awaited_once()
 
