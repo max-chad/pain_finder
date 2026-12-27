@@ -254,7 +254,8 @@ async def test_cmd_status_includes_efficiency_counters_when_latest_run_exists():
     assert "Monitored subreddits: 2" in text
     assert "Last run: r/python posts=100 pain=20 monetizable=5 skipped_existing=12 dedup_merged=3" in text
     assert "Scheduled job errors:" in text
-    assert "- hn_ingest last error at 2026-06-01T10:00:00+00:00: HN fetch failed" in text
+    assert "- hn_ingest last error at 2026-06-01T10:00:00+00:00" in text
+    assert "HN fetch failed" not in text
     assert "reviews_ingest" not in text
 
 
@@ -322,7 +323,8 @@ async def test_cmd_list_shows_monitor_errors():
 
     text = update.message.reply_text.await_args.args[0]
     assert "last success: never" in text
-    assert "last error at 2026-05-25T10:00:00+00:00: network down" in text
+    assert "last error at 2026-05-25T10:00:00+00:00" in text
+    assert "network down" not in text
 
 
 async def test_cmd_budget_truncates_long_pause_reason():
@@ -951,6 +953,57 @@ async def test_cmd_monitor_usage_on_bad_args():
 
 
 
+@pytest.mark.parametrize(
+    ("kind", "chat_id", "sender", "operator", "allowed"),
+    [
+        ("private", 7, 7, None, True),
+        ("private", 7, 8, 8, False),
+        ("group", -7, 8, None, False),
+        ("supergroup", -7, 8, 8, True),
+        ("group", -7, 9, 8, False),
+        ("group", -7, None, 8, False),
+        ("channel", -7, 8, 8, False),
+    ],
+)
+def test_authorization_requires_the_chat_and_its_operator(monkeypatch, kind, chat_id, sender, operator, allowed):
+    import config
+
+    monkeypatch.setattr(config, "TELEGRAM_CHAT_ID", chat_id)
+    monkeypatch.setattr(config, "TELEGRAM_OPERATOR_ID", operator)
+    bot = PainFinderBot(scraper=None, classifier=None, db=None)
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(type=kind, id=chat_id),
+        effective_user=SimpleNamespace(id=sender, is_bot=False) if sender else None,
+    )
+    assert bot._is_authorized(update) is allowed
+    update.effective_chat.id = 42
+    assert not bot._is_authorized(update)
+
+
+async def test_group_member_cannot_resume_spending_export_or_change_triage(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "TELEGRAM_CHAT_ID", -7)
+    monkeypatch.setattr(config, "TELEGRAM_OPERATOR_ID", 8)
+    resume = AsyncMock()
+    export = AsyncMock()
+    db = AsyncMock()
+    bot = PainFinderBot(scraper=None, classifier=None, db=db, resume_budget_fn=resume, export_service=export)
+    update = _make_callback_update("triage:favorite:reddit:item")
+    update.message = AsyncMock()
+    update.effective_chat = SimpleNamespace(type="group", id=-7)
+    update.effective_user = SimpleNamespace(id=9, is_bot=False)
+    await bot.cmd_resume(update, _make_ctx([]))
+    await bot.cmd_export(update, _make_ctx([]))
+    await bot.on_callback_query(update, None)
+    resume.assert_not_awaited()
+    export.export.assert_not_awaited()
+    db.update_triage_status.assert_not_awaited()
+    update.effective_user.id = 8
+    await bot.on_callback_query(update, None)
+    db.update_triage_status.assert_awaited_once_with("reddit:item", "favorite")
+
+
 def _make_bot() -> PainFinderBot:
     """Minimal PainFinderBot for unit tests (no Telegram app)."""
     bot = PainFinderBot(scraper=AsyncMock(), classifier=AsyncMock(), db=AsyncMock())
@@ -994,6 +1047,20 @@ def test_evict_old_sessions_removes_expired():
     # Trigger eviction by creating a new session
     bot._create_session(signals, "r/python")
     assert token not in bot._sessions
+
+
+@pytest.mark.parametrize("action", ["sel:{}:0", "triage:favorite:{}:0", "loadmore:{}"])
+async def test_idle_callback_expires_at_24_hours(monkeypatch, action):
+    bot = _make_bot()
+    token = bot._create_session([_make_signal("p1", "complaint", "x")], "r/python")
+    now = bot._sessions[token]["created_at"] + 86400
+    monkeypatch.setattr("bot.time", SimpleNamespace(time=lambda: now))
+    update = _make_callback_update(action.format(token))
+    await bot.on_callback_query(update, None)
+    assert token not in bot._sessions
+    assert "expired" in update.callback_query.answer.await_args.args[0]
+    bot.db.update_triage_status.assert_not_awaited()
+    update.callback_query.edit_message_text.assert_not_awaited()
 
 
 def test_evict_old_sessions_keeps_recent():

@@ -183,8 +183,8 @@ class ExportService:
                     self._upsert_google_sheet, rows=rows, headers=headers, subreddit=subreddit
                 )
             except Exception as e:
-                warning = f"Google Sheets export failed: {e}"
-                logger.warning(warning)
+                warning = "Google Sheets export failed. The CSV is available. Check the sheet ID and sharing settings."
+                logger.warning("Google Sheets export failed (%s)", type(e).__name__)
 
         return ExportResult(
             csv_path=csv_path,

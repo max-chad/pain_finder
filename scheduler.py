@@ -159,8 +159,8 @@ class MonitoringScheduler:
             await self.db.update_last_checked(subreddit)
             logger.info("scheduled_analysis_complete stage=scheduler subreddit=%s", subreddit)
         except Exception as exc:
-            await self.db.mark_monitor_failed(subreddit, str(exc))
-            logger.exception("scheduled_analysis_failed stage=scheduler subreddit=%s", subreddit)
+            await self.db.mark_monitor_failed(subreddit, type(exc).__name__)
+            logger.error("scheduled_analysis_failed stage=scheduler subreddit=%s error=%s", subreddit, type(exc).__name__)
 
     async def _run_macro(self):
         logger.info("scheduled_macro_start stage=scheduler")
@@ -170,8 +170,8 @@ class MonitoringScheduler:
             await self.db.mark_scheduled_job_success("macro_weekly")
             logger.info("scheduled_macro_complete stage=scheduler")
         except Exception as exc:
-            await self.db.mark_scheduled_job_failure("macro_weekly", str(exc))
-            logger.exception("scheduled_macro_failed stage=scheduler")
+            await self.db.mark_scheduled_job_failure("macro_weekly", type(exc).__name__)
+            logger.error("scheduled_macro_failed stage=scheduler error=%s", type(exc).__name__)
 
     async def _run_hn(self):
         logger.info("scheduled_hn_start stage=scheduler")
@@ -181,8 +181,8 @@ class MonitoringScheduler:
             await self.db.mark_scheduled_job_success("hn_ingest")
             logger.info("scheduled_hn_complete stage=scheduler")
         except Exception as exc:
-            await self.db.mark_scheduled_job_failure("hn_ingest", str(exc))
-            logger.exception("scheduled_hn_failed stage=scheduler")
+            await self.db.mark_scheduled_job_failure("hn_ingest", type(exc).__name__)
+            logger.error("scheduled_hn_failed stage=scheduler error=%s", type(exc).__name__)
 
     async def _run_reviews(self):
         logger.info("scheduled_reviews_start stage=scheduler")
@@ -192,8 +192,8 @@ class MonitoringScheduler:
             await self.db.mark_scheduled_job_success("reviews_ingest")
             logger.info("scheduled_reviews_complete stage=scheduler")
         except Exception as exc:
-            await self.db.mark_scheduled_job_failure("reviews_ingest", str(exc))
-            logger.exception("scheduled_reviews_failed stage=scheduler")
+            await self.db.mark_scheduled_job_failure("reviews_ingest", type(exc).__name__)
+            logger.error("scheduled_reviews_failed stage=scheduler error=%s", type(exc).__name__)
 
     async def _run_digest(self):
         logger.info("scheduled_digest_start stage=scheduler")
@@ -203,5 +203,5 @@ class MonitoringScheduler:
             await self.db.mark_scheduled_job_success("daily_digest")
             logger.info("scheduled_digest_complete stage=scheduler")
         except Exception as exc:
-            await self.db.mark_scheduled_job_failure("daily_digest", str(exc))
-            logger.exception("scheduled_digest_failed stage=scheduler")
+            await self.db.mark_scheduled_job_failure("daily_digest", type(exc).__name__)
+            logger.error("scheduled_digest_failed stage=scheduler error=%s", type(exc).__name__)

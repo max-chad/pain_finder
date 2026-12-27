@@ -198,7 +198,7 @@ class AnalysisPipeline:
                     logger.warning(
                         "dedup: embed failed for %s (%s), skipping dedup",
                         signal.post.post_id,
-                        exc,
+                        type(exc).__name__,
                     )
                     embedding = None
                 else:
@@ -213,7 +213,7 @@ class AnalysisPipeline:
                         logger.warning(
                             "dedup: merge check failed for %s (%s), skipping dedup",
                             signal.post.post_id,
-                            exc,
+                            type(exc).__name__,
                         )
                         is_dup = False
                     if is_dup:
@@ -428,7 +428,7 @@ class AnalysisPipeline:
             await self.db.mark_deep_dive_status(post_id, "failed", error=str(e))
             return DeepDiveRun(post_id=post_id, subreddit=subreddit, source=source, status="failed", error=str(e))
         except Exception as e:
-            error = str(e)
+            error = type(e).__name__
             await self.db.save_deep_dive(
                 post_id=post_id,
                 subreddit=subreddit,
@@ -437,11 +437,12 @@ class AnalysisPipeline:
                 error=error,
             )
             await self.db.mark_deep_dive_status(post_id, "failed", error=error)
-            logger.exception(
-                "deep_dive_failed stage=deep_dive subreddit=%s post_id=%s source=%s",
+            logger.error(
+                "deep_dive_failed stage=deep_dive subreddit=%s post_id=%s source=%s error=%s",
                 subreddit,
                 post_id,
                 source,
+                error,
             )
             return DeepDiveRun(post_id=post_id, subreddit=subreddit, source=source, status="failed", error=error)
 

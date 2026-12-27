@@ -164,7 +164,7 @@ class DSPyRedditPainParser:
         except (BudgetCapReachedError, OpenRouterUsageAccountingError):
             raise
         except Exception as exc:
-            logger.warning("DSPy Reddit parser failed for %s: %s", post.post_id, exc)
+            logger.warning("DSPy Reddit parser failed for %s: %s", post.post_id, type(exc).__name__)
             return None
 
     def _pricing_entry(self) -> dict[str, float]:
@@ -283,7 +283,7 @@ class DSPyRedditPainParser:
                 self.model,
                 "dspy_analyze_post",
                 post.post_id,
-                exc,
+                type(exc).__name__,
             )
             raise OpenRouterUsageAccountingError(
                 f"llm_usage_record_failed model={self.model} operation=dspy_analyze_post post_id={post.post_id}"

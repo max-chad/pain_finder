@@ -261,13 +261,16 @@ class PainFinderBot:
     def _is_authorized(self, update: "Update") -> bool:
         import config
 
-        if update.effective_chat is None:
+        chat, sender = update.effective_chat, update.effective_user
+        if chat is None or chat.id != config.TELEGRAM_CHAT_ID or sender is None or sender.is_bot:
             return False
-        return update.effective_chat.id == config.TELEGRAM_CHAT_ID
+        if chat.type == "private":
+            return sender.id == chat.id
+        return chat.type in {"group", "supergroup"} and config.TELEGRAM_OPERATOR_ID is not None and sender.id == config.TELEGRAM_OPERATOR_ID
 
     def _evict_old_sessions(self) -> None:
         cutoff = time.time() - 86400  # 24 hours
-        expired = [t for t, s in self._sessions.items() if s["created_at"] < cutoff]
+        expired = [t for t, s in self._sessions.items() if s["created_at"] <= cutoff]
         for t in expired:
             del self._sessions[t]
 
@@ -457,8 +460,8 @@ class PainFinderBot:
                     )
             await self._send_grouped_notification_reply(update, signals, f"r/{subreddit}")
         except Exception as e:
-            logger.exception("Analyze command failed")
-            await update.message.reply_text(f"Error: {e}")
+            logger.error("Analyze command failed (%s)", type(e).__name__)
+            await update.message.reply_text("Analysis failed. Check source availability and the provider settings.")
 
     async def cmd_monitor(self, update, ctx):
         if not self._is_authorized(update) or update.message is None:
@@ -501,7 +504,8 @@ class PainFinderBot:
             line = f"- r/{sub['name']} every {sub['interval_hours']}h (last success: {last})"
             if sub.get("last_error"):
                 attempted = sub.get("last_attempted_at") or "unknown"
-                line += f" last error at {attempted}: {sub['last_error']}"
+                # Older databases can contain raw provider messages.
+                line += f" last error at {attempted}"
             lines.append(line)
         await update.message.reply_text(limit_telegram_text("\n".join(lines)))
 
@@ -538,7 +542,7 @@ class PainFinderBot:
             lines.append("Scheduled job errors:")
             for job in failed_jobs:
                 attempted = job.get("last_attempted_at") or "unknown"
-                lines.append(f"- {job['job_name']} last error at {attempted}: {job['last_error']}")
+                lines.append(f"- {job['job_name']} last error at {attempted}")
         await update.message.reply_text(limit_telegram_text("\n".join(lines)))
 
     async def cmd_export(self, update, ctx):
@@ -570,7 +574,7 @@ class PainFinderBot:
                 await update.message.reply_text("Export path is outside the configured reports directory.")
                 return
             if not export_path.exists():
-                await update.message.reply_text(f"Export file not found: {result.csv_path}")
+                await update.message.reply_text("Export file not found. Run the export again.")
                 return
             with open(export_path, "rb") as export_file:
                 await update.message.reply_document(
@@ -590,7 +594,7 @@ class PainFinderBot:
             return
         json_path = report.get("json_path")
         if not json_path or not os.path.exists(json_path):
-            await update.message.reply_text(f"Report file not found: {json_path}")
+            await update.message.reply_text("Report file not found. Run the analysis again.")
             return
         import config
 
@@ -762,6 +766,7 @@ class PainFinderBot:
         query = update.callback_query
         if query is None:
             return
+        self._evict_old_sessions()
         data = query.data or ""
         try:
             if data.startswith("sel:"):
@@ -780,8 +785,8 @@ class PainFinderBot:
                 text, keyboard = self._render_card_view(token, session, idx)
                 try:
                     await query.edit_message_text(text, reply_markup=keyboard)
-                except Exception:
-                    logger.warning("edit_message_text failed", exc_info=True)
+                except Exception as exc:
+                    logger.warning("edit_message_text failed (%s)", type(exc).__name__)
                     await query.answer("Could not update message \u2014 try again.", show_alert=True)
                     return
                 await query.answer()
@@ -798,8 +803,8 @@ class PainFinderBot:
                 text, keyboard = self._render_list_view(token, session)
                 try:
                     await query.edit_message_text(text, reply_markup=keyboard)
-                except Exception:
-                    logger.warning("edit_message_text failed", exc_info=True)
+                except Exception as exc:
+                    logger.warning("edit_message_text failed (%s)", type(exc).__name__)
                     await query.answer("Could not update message \u2014 try again.", show_alert=True)
                     return
                 await query.answer()
@@ -814,8 +819,8 @@ class PainFinderBot:
                 text, keyboard = self._render_list_view(token, session)
                 try:
                     await query.edit_message_text(text, reply_markup=keyboard)
-                except Exception:
-                    logger.warning("edit_message_text failed", exc_info=True)
+                except Exception as exc:
+                    logger.warning("edit_message_text failed (%s)", type(exc).__name__)
                     await query.answer("Could not update message \u2014 try again.", show_alert=True)
                     return
                 await query.answer()
@@ -953,8 +958,8 @@ class PainFinderBot:
                 return
 
             await query.answer("Unsupported action", show_alert=False)
-        except Exception:
-            logger.exception("Callback processing failed")
+        except Exception as exc:
+            logger.error("Callback processing failed (%s)", type(exc).__name__)
             await query.answer("Action failed", show_alert=False)
 
     @staticmethod

@@ -111,9 +111,11 @@ async def test_record_usage_writes_and_triggers_pause_if_crossed():
         completion_tokens=30,
         cost_usd=0.2,
         post_id="reddit:abc",
+        request_path="https://gateway.example/v1/chat/completions?trace=private#fragment",
     )
 
     db.record_llm_usage.assert_awaited_once()
+    assert db.record_llm_usage.await_args.kwargs["request_path"] == "https://gateway.example/v1/chat/completions"
     db.pause_llm.assert_awaited_once()
     callback.assert_awaited_once()
 

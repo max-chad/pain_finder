@@ -67,7 +67,7 @@ async def test_run_smoke_reports_source_exceptions(monkeypatch):
 
     assert exit_code == 1
     assert payload["ok"] is False
-    assert payload["errors"] == [{"source": "reddit", "reason": "exception", "error": "network unavailable"}]
+    assert payload["errors"] == [{"source": "reddit", "reason": "exception", "error": "RuntimeError"}]
 
 
 async def test_run_smoke_rejects_invalid_source_json_env(monkeypatch):

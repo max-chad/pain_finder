@@ -1,4 +1,5 @@
 import asyncio
+from xml.etree.ElementTree import ParseError
 
 import pytest
 import httpx
@@ -120,6 +121,11 @@ async def test_fetch_public_json_returns_posts_with_top_comments(respx_mock):
     assert posts[0].source_created_ts == 1713600000
     assert posts[0].source_created_at == "2024-04-20T08:00:00+00:00"
     assert posts[0].author_name == "alice"
+
+
+def test_atom_reader_rejects_doctypes():
+    with pytest.raises(ParseError, match="document type"):
+        RedditScraper._parse_rss_entries("smallbusiness", "<!DOCTYPE feed><feed/>")
 
 
 def test_parse_rss_entries_preserves_source_timestamp_and_author():

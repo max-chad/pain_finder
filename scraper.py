@@ -43,6 +43,17 @@ class Post:
     author_name: str | None = None
 
 
+class _AtomTreeBuilder(ET.TreeBuilder):
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise ET.ParseError("Atom feeds must not declare a document type")
+
+
+def _read_atom(text: str) -> ET.Element:
+    parser = ET.XMLParser(target=_AtomTreeBuilder())
+    parser.feed(text)
+    return parser.close()
+
+
 class RedditScraper:
     def __init__(
         self,
@@ -77,15 +88,15 @@ class RedditScraper:
             try:
                 return await self._fetch_praw(subreddit, limit, timeframe)
             except Exception as e:
-                logger.warning("PRAW failed (%s), falling back to OAuth JSON", e)
+                logger.warning("PRAW failed (%s), falling back to OAuth JSON", type(e).__name__)
             try:
                 return await self._fetch_oauth_json(subreddit, limit, timeframe)
             except Exception as e:
-                logger.warning("OAuth JSON failed (%s), falling back to public JSON", e)
+                logger.warning("OAuth JSON failed (%s), falling back to public JSON", type(e).__name__)
         try:
             return await self._fetch_public_json(subreddit, limit, timeframe)
         except Exception as e:
-            logger.warning("Public JSON failed (%s), falling back to RSS", e)
+            logger.warning("Public JSON failed (%s), falling back to RSS", type(e).__name__)
             return await self._fetch_rss(subreddit, limit, timeframe)
 
     async def fetch_full_thread(
@@ -100,11 +111,11 @@ class RedditScraper:
             try:
                 return await self._fetch_full_thread_praw(subreddit, post_id, max_comments)
             except Exception as e:
-                logger.warning("PRAW full thread failed (%s), trying OAuth JSON", e)
+                logger.warning("PRAW full thread failed (%s), trying OAuth JSON", type(e).__name__)
             try:
                 return await self._fetch_full_thread_oauth(post_id, max_comments)
             except Exception as e:
-                logger.warning("OAuth full thread failed (%s), using public JSON fallback", e)
+                logger.warning("OAuth full thread failed (%s), using public JSON fallback", type(e).__name__)
         return await self._fetch_full_thread_json(post_id, max_comments)
 
     @staticmethod
@@ -366,7 +377,7 @@ class RedditScraper:
 
     @classmethod
     def _parse_rss_entries(cls, subreddit: str, xml_text: str, *, discovery_query: str = "") -> list[Post]:
-        root = ET.fromstring(xml_text)
+        root = _read_atom(xml_text)
         posts: list[Post] = []
         for entry in root.findall("atom:entry", ATOM_NS):
             entry_id = entry.findtext("atom:id", default="", namespaces=ATOM_NS)
@@ -530,7 +541,7 @@ class RedditScraper:
                     )
                 except Exception as e:
                     feed_error = e
-                    logger.warning("Reddit public feed failed for r/%s feed=%s: %s", subreddit, feed, e)
+                    logger.warning("Reddit public feed failed for r/%s feed=%s: %s", subreddit, feed, type(e).__name__)
                     return None
 
             payloads = await asyncio.gather(*(fetch_feed(feed, params) for feed, params in feed_requests))
@@ -566,7 +577,7 @@ class RedditScraper:
                         headers=headers,
                     )
                 except Exception as e:
-                    logger.warning("Reddit public search failed for r/%s query=%r: %s", subreddit, query, e)
+                    logger.warning("Reddit public search failed for r/%s: %s", subreddit, type(e).__name__)
                     return None
 
             search_payloads = await asyncio.gather(
@@ -577,7 +588,7 @@ class RedditScraper:
                     continue
                 children = self._post_listing_children(payload)
                 if children is None:
-                    logger.warning("Reddit public search returned malformed listing for r/%s query=%r", subreddit, query)
+                    logger.warning("Reddit public search returned malformed listing for r/%s", subreddit)
                     continue
                 for child in children:
                     post_data = child.get("data", {}) if isinstance(child, dict) else {}
@@ -630,7 +641,7 @@ class RedditScraper:
                     return self._decode_response_content(response)
                 except Exception as e:
                     feed_error = e
-                    logger.warning("RSS feed failed for r/%s feed=%s: %s", subreddit, feed, e)
+                    logger.warning("RSS feed failed for r/%s feed=%s: %s", subreddit, feed, type(e).__name__)
                     return ""
 
             feed_payloads = await asyncio.gather(*(fetch_feed(feed, params) for feed, params in feed_requests))
@@ -642,7 +653,7 @@ class RedditScraper:
                 try:
                     parsed_posts = self._parse_rss_entries(subreddit, payload)
                 except ET.ParseError as e:
-                    logger.warning("RSS parse failed for r/%s feed payload: %s", subreddit, e)
+                    logger.warning("RSS parse failed for r/%s feed payload: %s", subreddit, type(e).__name__)
                     continue
                 for post in parsed_posts:
                     self._merge_post(posts_by_id, post)
@@ -660,7 +671,7 @@ class RedditScraper:
                     response.raise_for_status()
                     return self._decode_response_content(response)
                 except Exception as e:
-                    logger.warning("RSS search failed for r/%s query %r: %s", subreddit, query, e)
+                    logger.warning("RSS search failed for r/%s: %s", subreddit, type(e).__name__)
                     return None
 
             search_requests = self._iter_search_requests(limit=limit)
@@ -671,7 +682,7 @@ class RedditScraper:
                 try:
                     parsed_posts = self._parse_rss_entries(subreddit, payload, discovery_query=query)
                 except ET.ParseError as e:
-                    logger.warning("RSS search parse failed for r/%s query %r: %s", subreddit, query, e)
+                    logger.warning("RSS search parse failed for r/%s: %s", subreddit, type(e).__name__)
                     continue
                 for post in parsed_posts:
                     self._merge_post(posts_by_id, post)
@@ -712,7 +723,7 @@ class RedditScraper:
                     )
                 except Exception as e:
                     feed_error = e
-                    logger.warning("Reddit OAuth feed failed for r/%s feed=%s: %s", subreddit, feed, e)
+                    logger.warning("Reddit OAuth feed failed for r/%s feed=%s: %s", subreddit, feed, type(e).__name__)
                     return None
 
             payloads = await asyncio.gather(*(fetch_feed(feed, params) for feed, params in feed_requests))
@@ -746,7 +757,7 @@ class RedditScraper:
                         params=params,
                     )
                 except Exception as e:
-                    logger.warning("Reddit OAuth search failed for r/%s query=%r: %s", subreddit, query, e)
+                    logger.warning("Reddit OAuth search failed for r/%s: %s", subreddit, type(e).__name__)
                     return None
 
             search_payloads = await asyncio.gather(
@@ -757,7 +768,7 @@ class RedditScraper:
                     continue
                 children = self._post_listing_children(payload)
                 if children is None:
-                    logger.warning("Reddit OAuth search returned malformed listing for r/%s query=%r", subreddit, query)
+                    logger.warning("Reddit OAuth search returned malformed listing for r/%s", subreddit)
                     continue
                 for child in children:
                     post_data = child.get("data", {}) if isinstance(child, dict) else {}
@@ -942,13 +953,13 @@ class RedditScraper:
             response.raise_for_status()
             payload = self._decode_response_content(response)
         except Exception as e:
-            logger.debug("Unable to fetch comments via RSS for %s: %s", post_id, e)
+            logger.debug("Unable to fetch comments via RSS for %s: %s", post_id, type(e).__name__)
             return []
 
         try:
-            root = ET.fromstring(payload)
+            root = _read_atom(payload)
         except ET.ParseError as e:
-            logger.debug("Unable to parse comments RSS for %s: %s", post_id, e)
+            logger.debug("Unable to parse comments RSS for %s: %s", post_id, type(e).__name__)
             return []
 
         comments: list[str] = []
@@ -1124,11 +1135,10 @@ class RedditScraper:
                 retry_after = e.response.headers.get("Retry-After") if e.response else None
                 delay = self._compute_backoff_delay(attempt, retry_after=retry_after)
                 logger.warning(
-                    "Reddit HTTP %s attempt %d/%d for %s, retrying in %.2fs",
+                    "Reddit HTTP %s attempt %d/%d, retrying in %.2fs",
                     status_code,
                     attempt,
                     attempts,
-                    url,
                     delay,
                 )
                 await asyncio.sleep(delay)
@@ -1138,11 +1148,10 @@ class RedditScraper:
                     raise
                 delay = self._compute_backoff_delay(attempt)
                 logger.warning(
-                    "Reddit request error attempt %d/%d for %s: %s; retrying in %.2fs",
+                    "Reddit request error attempt %d/%d (%s), retrying in %.2fs",
                     attempt,
                     attempts,
-                    url,
-                    e,
+                    type(e).__name__,
                     delay,
                 )
                 await asyncio.sleep(delay)

@@ -3,10 +3,22 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Awaitable, Callable
+from urllib.parse import urlsplit
 
 from db import Database
 
 logger = logging.getLogger(__name__)
+
+
+def _ledger_endpoint(value: str | None) -> str | None:
+    """Keep usage attribution without saving URL credentials or query values."""
+    if not value:
+        return value
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    return parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
 
 
 class BudgetCapReachedError(RuntimeError):
@@ -126,7 +138,7 @@ class BudgetGuard:
             fallback_reason=fallback_reason,
             schema_version=schema_version,
             provider=provider,
-            request_path=request_path,
+            request_path=_ledger_endpoint(request_path),
             candidate_stage=candidate_stage,
         )
 

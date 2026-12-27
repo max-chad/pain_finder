@@ -154,6 +154,9 @@ def _bool_value(name: str, raw: Any) -> bool:
 
 TELEGRAM_BOT_TOKEN = _required_env("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = _required_int_env("TELEGRAM_CHAT_ID")
+TELEGRAM_OPERATOR_ID = _required_int_env("TELEGRAM_OPERATOR_ID") if _first_env("TELEGRAM_OPERATOR_ID") else None
+if TELEGRAM_OPERATOR_ID is not None and TELEGRAM_OPERATOR_ID <= 0:
+    raise ValueError("TELEGRAM_OPERATOR_ID must be a positive user ID")
 
 REDDIT_CLIENT_ID = os.getenv("REDDIT_CLIENT_ID", "")
 REDDIT_CLIENT_SECRET = os.getenv("REDDIT_CLIENT_SECRET", "")

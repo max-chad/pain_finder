@@ -692,7 +692,7 @@ class Database:
             await self._conn.commit()
         except Exception as e:
             await self._conn.rollback()
-            logger.error("Failed to insert pain point %s: %s", post_id, e)
+            logger.error("Failed to insert pain point %s: %s", post_id, type(e).__name__)
             raise
 
     async def get_pain_points(self, subreddit: str) -> list[dict[str, Any]]:
