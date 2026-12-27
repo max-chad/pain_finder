@@ -44,6 +44,16 @@ async def test_export_service_writes_csv_and_returns_warning_when_sheets_fails(t
     assert result.sheet_url is None
 
 
+async def test_export_keeps_sheet_provider_details_out_of_messages_and_logs(tmp_path, caplog):
+    db = AsyncMock()
+    db.list_export_rows.return_value = []
+    service = ExportService(db=db, reports_dir=str(tmp_path), min_wtp=8, sheets_credentials_json="{}", sheets_spreadsheet_id="sheet-id")
+    with patch.object(service, "_upsert_google_sheet", side_effect=RuntimeError("private provider details")):
+        result = await service.export(subreddit="python")
+    assert result.warning and "Google Sheets export failed" in result.warning
+    assert "private provider details" not in result.warning + caplog.text
+
+
 async def test_export_service_works_without_sheets_config(tmp_path):
     db = AsyncMock()
     db.list_export_rows.return_value = []

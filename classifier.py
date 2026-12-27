@@ -634,8 +634,8 @@ class Classifier:
                     raise
                 except OpenRouterUsageAccountingError:
                     raise
-                except Exception:
-                    logger.exception("classify_post_failed stage=classify post_id=%s", post.post_id)
+                except Exception as exc:
+                    logger.error("classify_post_failed stage=classify post_id=%s error=%s", post.post_id, type(exc).__name__)
                     return None
 
         signals = await asyncio.gather(*(_classify_with_limit(post) for post in posts))

@@ -119,7 +119,7 @@ class ReviewScraper:
                 target_posts = await self.fetch_negative_reviews(target=target, max_reviews=target_limit)
             except ReviewFetchError as exc:
                 failed_targets.append(target.name)
-                logger.warning("Review target failed for %s: %s", target.name, exc)
+                logger.warning("Review target failed (%s)", type(exc).__name__)
                 continue
             successful_targets += 1
             all_posts.extend(target_posts)
@@ -164,8 +164,8 @@ class ReviewScraper:
                             )
                     return bytes(body).decode(encoding, errors="replace")
         except httpx.HTTPError as e:
-            logger.warning("Review scraper failed for %s: %s", url, e)
-            raise ReviewFetchError(f"Review scraper failed for {url}") from e
+            logger.warning("Review scraper failed (%s)", type(e).__name__)
+            raise ReviewFetchError("Review scraper failed") from e
 
     def _parse_appstore_reviews(self, html: str) -> list[dict[str, Any]]:
         soup = BeautifulSoup(html, "html.parser")

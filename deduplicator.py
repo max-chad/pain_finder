@@ -51,7 +51,7 @@ class Deduplicator:
         try:
             stored = await self._get_cache()
         except Exception as exc:
-            logger.warning("dedup: DB read failed (%s), skipping dedup check", exc)
+            logger.warning("dedup: DB read failed (%s), skipping dedup check", type(exc).__name__)
             return False
 
         best_score = 0.0
@@ -81,7 +81,7 @@ class Deduplicator:
                 )
                 self._cache = None  # refresh so subsequent posts see updated state
             except Exception as exc:
-                logger.warning("dedup: merge_duplicate failed (%s), skipping", exc)
+                logger.warning("dedup: merge_duplicate failed (%s), skipping", type(exc).__name__)
                 return False
             return True
 
@@ -117,7 +117,7 @@ class Deduplicator:
                 logger.warning(
                     "dedup backfill: embed failed for %s (%s), skipping",
                     record["post_id"],
-                    exc,
+                    type(exc).__name__,
                 )
 
         # Phase 2: pairwise merge pass over all stored embeddings
@@ -157,7 +157,7 @@ class Deduplicator:
                         )
                     except Exception as exc:
                         merge_failed_count += 1
-                        logger.warning("dedup backfill: merge failed (%s)", exc)
+                        logger.warning("dedup backfill: merge failed (%s)", type(exc).__name__)
 
         logger.info(
             "dedup backfill complete: %d pairs merged embed_failed_count=%d merge_failed_count=%d",

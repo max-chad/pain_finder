@@ -281,7 +281,7 @@ async def run_smoke(argv: Sequence[str] | None = None) -> tuple[int, dict[str, A
                 posts = await _fetch_reviews(config, limit=limit)
                 context = {"targets_configured": enabled_review_target_count}
         except Exception as exc:
-            errors.append({"source": source, "reason": "exception", "error": str(exc)})
+            errors.append({"source": source, "reason": "exception", "error": type(exc).__name__})
             continue
 
         preview = [_post_preview(post) for post in posts[: min(5, limit)]]

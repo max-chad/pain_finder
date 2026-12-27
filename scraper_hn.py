@@ -123,13 +123,13 @@ class HackerNewsScraper:
                     if not isinstance(payload, dict):
                         raise ValueError("HN response must be a JSON object")
                 except (httpx.HTTPError, JSONDecodeError, ValueError) as e:
-                    logger.warning("HN fetch failed for query '%s': %s", keyword, e)
+                    logger.warning("HN fetch failed (%s)", type(e).__name__)
                     failed_queries.append(keyword)
                     continue
 
                 raw_hits = payload.get("hits", [])
                 if not isinstance(raw_hits, list):
-                    logger.warning("HN fetch failed for query '%s': hits must be a JSON array", keyword)
+                    logger.warning("HN fetch failed: hits must be a JSON array")
                     failed_queries.append(keyword)
                     continue
                 successful_queries += 1

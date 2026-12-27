@@ -147,12 +147,12 @@ class Embedder:
                 max_response_bytes=self._max_response_bytes,
             )
         except Exception as exc:
-            logger.warning("Provider embed failed (%s), trying sentence-transformers", exc)
+            logger.warning("Provider embed failed (%s), trying sentence-transformers", type(exc).__name__)
 
         try:
             return self._st_embed(text)
         except Exception as exc:
-            logger.warning("sentence-transformers embed failed (%s), using bag-of-words", exc)
+            logger.warning("sentence-transformers embed failed (%s), using bag-of-words", type(exc).__name__)
 
         return _bow_embed(text)
 

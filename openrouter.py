@@ -365,7 +365,7 @@ class OpenRouterClient:
             return None
         result = self._parse_primary_result(payload)
         if result is None:
-            logger.warning("OpenRouter primary output failed validation: %s", payload)
+            logger.warning("OpenRouter primary output failed validation")
         return result
 
     async def analyze_legacy_post(
@@ -390,7 +390,7 @@ class OpenRouterClient:
             return None
         result = self._parse_legacy_result(payload)
         if result is None:
-            logger.warning("OpenRouter legacy output failed validation: %s", payload)
+            logger.warning("OpenRouter legacy output failed validation")
         return result
 
     async def analyze_deep_dive(self, title: str, thread_text: str, post_id: str | None = None) -> DeepDiveResult | None:
@@ -408,7 +408,7 @@ class OpenRouterClient:
             return None
         result = self._parse_deep_dive_result(payload)
         if result is None:
-            logger.warning("OpenRouter deep dive output failed validation: %s", payload)
+            logger.warning("OpenRouter deep dive output failed validation")
         return result
 
     async def label_macro_cluster(
@@ -434,7 +434,7 @@ class OpenRouterClient:
             return None
         result = self._parse_cluster_label(payload)
         if result is None:
-            logger.warning("OpenRouter cluster labeling failed validation: %s", payload)
+            logger.warning("OpenRouter cluster labeling failed validation")
         return result
 
     async def generate_gtm(self, context: str, post_id: str | None = None) -> GTMGenerationResult | None:
@@ -452,7 +452,7 @@ class OpenRouterClient:
             return None
         result = self._parse_gtm_result(payload)
         if result is None:
-            logger.warning("OpenRouter GTM output failed validation: %s", payload)
+            logger.warning("OpenRouter GTM output failed validation")
         return result
 
     async def _request_json_response(
@@ -552,7 +552,7 @@ class OpenRouterClient:
                                 delay = RETRY_BACKOFF_SECONDS[attempt - 1]
                                 logger.warning(
                                     "OpenRouter request error %s attempt %d/%d model=%s operation=%s retry=%.1fs",
-                                    e,
+                                    type(e).__name__,
                                     attempt,
                                     _max_attempts,
                                     model,
@@ -563,7 +563,7 @@ class OpenRouterClient:
                                 continue
                             raise
             except (httpx.HTTPError, KeyError, IndexError, TypeError, AttributeError, RuntimeError, json.JSONDecodeError) as e:
-                logger.warning("OpenRouter request failed: %s", e)
+                logger.warning("OpenRouter request failed: %s operation=%s", type(e).__name__, operation)
                 return None
 
     async def _admit_budget(self, operation: str) -> Any:
@@ -619,7 +619,7 @@ class OpenRouterClient:
         try:
             return await get_fn(cache_key)
         except Exception as e:
-            logger.warning("OpenRouter cache lookup failed for key=%s: %s", cache_key, e)
+            logger.warning("OpenRouter cache lookup failed for key=%s: %s", cache_key, type(e).__name__)
             return None
 
     async def _set_cached_payload(
@@ -638,7 +638,7 @@ class OpenRouterClient:
         try:
             await set_fn(cache_key=cache_key, model=model, operation=operation, payload=payload)
         except Exception as e:
-            logger.warning("OpenRouter cache write failed for key=%s: %s", cache_key, e)
+            logger.warning("OpenRouter cache write failed for key=%s: %s", cache_key, type(e).__name__)
 
     async def _record_usage_from_response(
         self,
@@ -682,7 +682,7 @@ class OpenRouterClient:
                     model,
                     operation,
                     post_id,
-                    e,
+                    type(e).__name__,
                 )
                 raise OpenRouterUsageAccountingError(
                     f"llm_usage_record_failed model={model} operation={operation} post_id={post_id}"
